@@ -2,15 +2,16 @@
 from __future__ import annotations
 
 import csv
-import json
 from pathlib import Path
 
 from shapely.geometry import shape,mapping
 
-from .core import Bridge,BridgeError,json_text,sha,read_native,require_native_crs
+from .foundation import BridgeError, strict_json_text as json_text
+from .io.native import require_native_crs
+from .ledger.sqlite_ledger import SQLiteLedger as Bridge
+from .snapshot import read_native
 from .creation import prepare_creation
 from .features import _native_collection
-from .raster import explicit_crs
 from .vector import prepare_vector_operation
 from .exchange import query_attributes
 from .artifacts import begin_bundle,finish_bundle,fail_bundle

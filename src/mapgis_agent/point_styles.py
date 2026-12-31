@@ -1,7 +1,9 @@
 """Verified PNT_INFO fields for native annotation/symbol update and readback."""
 import math,struct
 
-from .core import BridgeError,native_ids,read_native
+from .foundation import BridgeError
+from .io.native import native_ids
+from .snapshot import read_native
 
 # Names/opcodes match the small immutable table in the owned native worker.
 # Offsets are within the 62 saved PNT_INFO bytes, not the whole WT record.

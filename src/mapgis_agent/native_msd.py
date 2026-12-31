@@ -5,17 +5,18 @@ rebased owned snapshot, never an original. Native ordinals stay in the worker.
 """
 from __future__ import annotations
 
-import json,math,os,re,shutil,uuid
+import json,math,re,shutil,uuid
 from pathlib import Path
-import psutil
-from pydantic import BaseModel,ConfigDict,StrictInt
+from pydantic import BaseModel,ConfigDict
 from pyproj import CRS
 
-from .artifacts import begin_bundle,finish_bundle,fail_bundle,reconcile_bundle
-from .core import Bridge,BridgeError,json_text
-from .native_backend import backend_configuration,_run_child,completed_native_child
+from .artifacts import begin_bundle,finish_bundle,fail_bundle
+from .native_business.reconcile_helpers import (
+    record_producer, recover_native, require_sources_unchanged,
+)
+from .foundation import BridgeError, file_sha, json_text
+from .native_backend import backend_configuration,_run_child
 from .native_paths import NativePathAlias
-from .raster import file_sha
 
 
 class MsiSource(BaseModel):
@@ -94,10 +95,6 @@ def _bound(file,digest,expected_members):
     return info,[{'file':info['file'],'sha256':digest}]+[{'file':k,'sha256':v} for k,v in info['members'].items()]
 
 
-def _sources_unchanged(sources):
-    if any(not Path(s['file']).is_file() or file_sha(Path(s['file']))!=s['sha256'] for s in sources):raise BridgeError('STALE_SOURCE')
-
-
 def _frame(images,parameters):
     if parameters.coordinate_frame!='native':raise BridgeError('MSD_COORDINATE_FRAME: declare coordinate_frame=native only after establishing common physical coordinates')
     known=[v['crs_wkt'] for v in images if v.get('crs_wkt')]
@@ -145,7 +142,7 @@ def native_msd_info(root,file,expected_sha256,expected_members,query_bounds=None
     images=[{**image,'name':f'image-{i:04d}.msi'} for i,image in enumerate(info['images'],1)]
     for image in images:_copy_image(image,folder,image['name'])
     _index(folder/'input.msd',[v['name'] for v in images]);host,events=_invoke(root,folder,'inspect')
-    result=_result(events,images);_sources_unchanged(sources)
+    result=_result(events,images);require_sources_unchanged(sources)
     if any(file_sha(folder/v['name'])!=v['expected_sha256'] for v in images):raise BridgeError('NATIVE_MSD_MEMBER_CHANGED')
     if query_bounds is not None:
         a,b,c,d=query_bounds;selected=[v['index'] for v in result['images'] if v['native_bounds'][0]<=c and v['native_bounds'][2]>=a and v['native_bounds'][1]<=d and v['native_bounds'][3]>=b]
@@ -173,7 +170,7 @@ def _prepare(bridge,info,adds,removes,parameters,request_id,operation,sources):
     stage,receipt,created=begin_bundle(bridge,payload,request_id,sources,p.name)
     if not created:return receipt
     try:
-        owner=psutil.Process();(stage/'producer.json').write_text(json_text({'pid':os.getpid(),'start':owner.create_time(),'executable':owner.exe()}),encoding='utf8')
+        record_producer(stage)
         native=stage/'native';native.mkdir()
         for image in old+new:_copy_image(image,native,image['name'])
         if info:_index(native/'input.msd',[v['name'] for v in old])
@@ -212,8 +209,8 @@ def finish_native_msd(bridge,request_id,stage,payload,execution,events,recovered
     result=_result(actual,expected)
     if any(file_sha(fresh/v['name'])!=v['expected_sha256'] for v in expected):raise BridgeError('NATIVE_MSD_MEMBER_CHANGED')
     if first!=result:raise BridgeError('NATIVE_MSD_REOPEN_DIFF')
-    with bridge.connect() as db:receipt=json.loads(db.execute('SELECT receipt FROM commands WHERE id=?',(request_id,)).fetchone()['receipt'])
-    _sources_unchanged(receipt['sources'])
+    receipt = bridge.status(request_id)
+    require_sources_unchanged(receipt['sources'])
     files=stage/'files';files.mkdir(exist_ok=recovered);target=files/payload['parameters']['name'];shutil.copyfile(candidate,target)
     for image in expected:_copy_image(image,files,image['name'])
     witness={'schema':'mapgis-agent/msd/1','native_sha256':saved['sha256'],'coordinate_frame':payload['coordinate_frame'],
@@ -227,16 +224,5 @@ def finish_native_msd(bridge,request_id,stage,payload,execution,events,recovered
 
 
 def reconcile_native_msd(bridge,request_id):
-    with bridge.connect() as db:row=db.execute('SELECT * FROM commands WHERE id=?',(request_id,)).fetchone()
-    if row is None:raise BridgeError('Unknown request_id')
-    receipt=bridge._receipt(row);stage=Path(receipt['stage'])
-    if row['state'] not in {'RUNNING','FAILED'} or (stage/'complete.json').is_file():return reconcile_bundle(bridge,request_id)
-    owner=json.loads((stage/'producer.json').read_text(encoding='utf8'))
-    try:
-        process=psutil.Process(owner['pid'])
-        if abs(process.create_time()-owner['start'])<.01 and process.exe()==owner['executable']:raise BridgeError('ARTIFACT_PRODUCER_RUNNING')
-    except psutil.NoSuchProcess:pass
-    result=completed_native_child(stage/'native','native-msd.json')
-    if result is None:raise BridgeError('ARTIFACT_INCOMPLETE: no MSD operation was replayed')
-    execution,events=result
-    return finish_native_msd(bridge,request_id,stage,receipt['payload'],execution,events,True)
+    return recover_native(bridge, request_id, finish_native_msd,
+                          'no MSD operation was replayed', log_name='native-msd.json')

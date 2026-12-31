@@ -16,7 +16,8 @@ from pymapgis import Reader
 from pymapgis import reader as native
 
 from .attribute_codec import read_header
-from .core import BridgeError, read_native, sha
+from .foundation import BridgeError, sha
+from .snapshot import read_native
 from .crs_contract import sidecar_path
 from .native_backend import _run_child, backend_configuration, native_file_info
 
@@ -111,7 +112,7 @@ def probe_native_l2(root, format, parameter_block_hex):
     if any(not math.isfinite(item['value']) for item in expected):
         raise BridgeError('L2_PARAMETER_BLOCK: all decoded scalar slots must be finite')
     root = Path(root).resolve()
-    executable, bas60 = backend_configuration(root)
+    executable, bas60 = backend_configuration(root, start_license_server=True)
     library = (bas60.parent/profile['library']).resolve()
     if library.parent != bas60.parent or not library.is_file() or sha(library.read_bytes()) != profile['sha256']:
         raise BridgeError('NATIVE_L2_BUILD_MISMATCH: expected the pinned legacy reader')

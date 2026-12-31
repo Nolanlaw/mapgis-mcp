@@ -3,12 +3,16 @@ from __future__ import annotations
 
 import ctypes as ct
 from ctypes import wintypes as wt
-import hashlib
 import json
 from pathlib import Path
 import struct
 import sys
 import zlib
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from mapgis_agent.foundation import sha
 
 
 def main(folder, specification):
@@ -66,7 +70,7 @@ def main(folder, specification):
         def chunk(name,data):return struct.pack('>I',len(data))+name+data+struct.pack('>I',zlib.crc32(name+data))
         png=b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',width,height,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(rows,6))+chunk(b'IEND',b'')
         output.write_bytes(png)
-        result={'state':'IMAGE_CAPTURED','file':str(output),'sha256':hashlib.sha256(png).hexdigest(),
+        result={'state':'IMAGE_CAPTURED','file':str(output),'sha256':sha(png),
             'width':width,'height':height,'method':'OWNED_JOB_PRINTWINDOW','screen_dc_read':False,'desktop_input_used':False}
         specification.with_suffix('.result.json').write_text(json.dumps(result),encoding='utf8')
     finally:

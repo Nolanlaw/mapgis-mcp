@@ -11,9 +11,12 @@ from pyproj.exceptions import ProjError
 from pyproj.transformer import TransformerGroup
 from shapely.geometry import Point,LineString,mapping
 
-from .core import Bridge,BridgeError,read_native
+from .foundation import BridgeError
+from .io.crs_sidecar import explicit_crs
+from .ledger.sqlite_ledger import SQLiteLedger as Bridge
+from .snapshot import read_native
 from .creation import prepare_creation
-from .raster import explicit_crs,crs_metadata
+from .raster import crs_metadata
 
 
 def _transformer(source_crs,target_crs,allow_unknown_accuracy=False):
@@ -84,7 +87,13 @@ def prepare_map_frame(bridge:Bridge,part:str,parameters:dict,template:dict,reque
     if target is None:raise BridgeError('EARTH_CRS_REQUIRED')
     scale=template.get('map_scale')
     if type(scale) not in (int,float) or not math.isfinite(scale) or scale<=0:raise BridgeError('EXPLICIT_SCALE')
-    _encoding_check(bridge,target,scale)
+    # The legacy default input datum is WGS84. Do not silently substitute
+    # CGCS2000 for it. An explicit CGCS2000 geographic frame enables sidecar output.
+    if (target.is_projected and target.geodetic_crs.to_epsg() == 4490
+            and original.equals(target.geodetic_crs, ignore_axis_order=True)):
+        template = {**template, 'crs': {'crs_delivery_mode': 'dual_sidecar', **template['crs']}}
+    elif template['crs'].get('crs_delivery_mode') != 'dual_sidecar':
+        _encoding_check(bridge,target,scale)
     west,south,east,north=bounds;xs,ys=_ticks(west,east,step),_ticks(south,north,step)
     rows=[];vertices=0;transform_metadata=None
     def add(points,text=None):

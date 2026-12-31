@@ -15,8 +15,8 @@ from shapely import get_num_coordinates, make_valid
 from shapely.affinity import affine_transform
 from shapely.geometry import MultiPolygon, mapping, shape
 
-from .core import BridgeError
 from .creation import prepare_creation
+from .foundation import BridgeError
 from .native_raster import _raster_sources, _snapshot_raster
 from .raster import explicit_crs, local_crs_matches
 
@@ -38,6 +38,58 @@ def _polygon_parts(geometry):
     return []
 
 
+def _validate_grid(ds, band, target_crs, template, expected_sha256):
+    if band > ds.count:
+        raise BridgeError('VECTORIZE_BAND: select an existing one-based band')
+    if ds.width*ds.height > 16000000:
+        raise BridgeError('VECTORIZE_SIZE: at most16000000 thematic pixels per request')
+    if ds.gcps[0] or ds.tags(ns='RPC') or ds.tags(ns='GEOLOCATION'):
+        raise BridgeError('VECTORIZE_GEOREFERENCE: explicitly rectify GCP/RPC/geolocation data to an affine grid first')
+    grid = ds.transform
+    determinant = grid.a*grid.e-grid.b*grid.d
+    if not all(math.isfinite(x) for x in grid[:6]) or not math.isfinite(determinant) or determinant == 0:
+        raise BridgeError('VECTORIZE_GEOREFERENCE: a finite invertible affine pixel grid is required')
+    actual_crs = CRS.from_wkt(ds.crs.to_wkt()) if ds.crs else None
+    local_match = (actual_crs is not None and target_crs is None
+                   and local_crs_matches(actual_crs, template['crs']))
+    if actual_crs is None:
+        if target_crs is not None or template['crs'].get('reference_sha256') != expected_sha256:
+            raise BridgeError('VECTORIZE_CRS: an unreferenced raster needs a source-hash-bound explicit local frame')
+    elif not local_match and (target_crs is None or not actual_crs.equals(target_crs, ignore_axis_order=True)):
+        raise BridgeError('VECTORIZE_CRS: output CRS must equal the observed source; transform in a separate explicit step')
+    return grid, determinant
+
+
+def _read_labels(ds, band):
+    raw = ds.read(band)
+    valid = ds.read_masks(band) > 0
+    selected = raw[valid]
+    limits = np.iinfo('int32')
+    if (not len(selected) or np.iscomplexobj(raw) or not np.isfinite(selected).all()
+            or np.any(selected != np.trunc(selected))
+            or np.any(selected < limits.min) or np.any(selected > limits.max)):
+        raise BridgeError('VECTORIZE_LABELS: nonempty finite exact signed32-bit integer classes required; zero is valid')
+    labels = np.where(valid, raw, 0).astype('int32')
+    return labels, valid
+
+
+def _region_features(polygon, index, label, matrix, determinant):
+    # The original WP/independent region walker can join multiple exteriors
+    # through a shared point and reconstruct a disconnected interior. Keep
+    # each valid polygon in its own native record, with a shared logical
+    # region_id so that 8-connectivity is retained without a self-touch ring.
+    for part_id, part in enumerate(_polygon_parts(polygon), 1):
+        part_pixels = round(part.area)
+        if part_pixels < 1 or abs(part.area-part_pixels) > 1e-8:
+            raise BridgeError('VECTORIZE_PIXEL_AREA_DIFF: nonintegral polygonal part')
+        mapped = affine_transform(part, matrix)
+        if mapped.is_empty or not mapped.is_valid or not all(math.isfinite(x) for x in mapped.bounds):
+            raise BridgeError('VECTORIZE_MAP_PRECISION: source affine cannot preserve a valid finite region')
+        yield {'type': 'Feature', 'id': f'region-{index:06d}:part-{part_id}', 'geometry': mapping(mapped),
+               'properties': {'region_id': index, 'part_id': part_id, 'class_id': label,
+                              'pixel_count': part_pixels, 'coord_area': part_pixels*abs(determinant)}}
+
+
 def prepare_raster_vectorization(bridge, file, expected_sha256, parameters, template, request_id,
                                  expected_members=None):
     p = parameters if isinstance(parameters, RasterVectorParameters) else RasterVectorParameters.model_validate(parameters)
@@ -52,31 +104,8 @@ def prepare_raster_vectorization(bridge, file, expected_sha256, parameters, temp
     with tempfile.TemporaryDirectory(prefix='read-', dir=folder) as temporary:
         snapshot = _snapshot_raster(source, sources, Path(temporary)/'input')
         with rasterio.open(snapshot) as ds:
-            if p.band > ds.count:
-                raise BridgeError('VECTORIZE_BAND: select an existing one-based band')
-            if ds.width*ds.height > 16000000:
-                raise BridgeError('VECTORIZE_SIZE: at most16000000 thematic pixels per request')
-            if ds.gcps[0] or ds.tags(ns='RPC') or ds.tags(ns='GEOLOCATION'):
-                raise BridgeError('VECTORIZE_GEOREFERENCE: explicitly rectify GCP/RPC/geolocation data to an affine grid first')
-            grid = ds.transform
-            determinant = grid.a*grid.e-grid.b*grid.d
-            if not all(math.isfinite(x) for x in grid[:6]) or not math.isfinite(determinant) or determinant == 0:
-                raise BridgeError('VECTORIZE_GEOREFERENCE: a finite invertible affine pixel grid is required')
-            actual_crs = CRS.from_wkt(ds.crs.to_wkt()) if ds.crs else None
-            local_match = (actual_crs is not None and target_crs is None
-                           and local_crs_matches(actual_crs, template['crs']))
-            if actual_crs is None:
-                if target_crs is not None or template['crs'].get('reference_sha256') != expected_sha256:
-                    raise BridgeError('VECTORIZE_CRS: an unreferenced raster needs a source-hash-bound explicit local frame')
-            elif not local_match and (target_crs is None or not actual_crs.equals(target_crs, ignore_axis_order=True)):
-                raise BridgeError('VECTORIZE_CRS: output CRS must equal the observed source; transform in a separate explicit step')
-            raw = ds.read(p.band); valid = ds.read_masks(p.band) > 0
-            selected = raw[valid]; limits = np.iinfo('int32')
-            if (not len(selected) or np.iscomplexobj(raw) or not np.isfinite(selected).all()
-                    or np.any(selected != np.trunc(selected))
-                    or np.any(selected < limits.min) or np.any(selected > limits.max)):
-                raise BridgeError('VECTORIZE_LABELS: nonempty finite exact signed32-bit integer classes required; zero is valid')
-            labels = np.where(valid, raw, 0).astype('int32')
+            grid, determinant = _validate_grid(ds, p.band, target_crs, template, expected_sha256)
+            labels, valid = _read_labels(ds, p.band)
             source_frame = {'width': ds.width, 'height': ds.height, 'transform': list(grid)[:6],
                             'crs_wkt': ds.crs.to_wkt() if ds.crs else None}
 
@@ -104,20 +133,8 @@ def prepare_raster_vectorization(bridge, file, expected_sha256, parameters, temp
             raise BridgeError('VECTORIZE_PIXEL_AREA_DIFF: region area is not an exact integral pixel footprint')
         label = int(value); regions = index
         pixel_geometries.append((polygon, label))
-        # The original WP/independent region walker can join multiple exteriors
-        # through a shared point and reconstruct a disconnected interior. Keep
-        # each valid polygon in its own native record, with a shared logical
-        # region_id so that8-connectivity is retained without a self-touch ring.
-        for part_id, part in enumerate(_polygon_parts(polygon), 1):
-            part_pixels = round(part.area)
-            if part_pixels < 1 or abs(part.area-part_pixels) > 1e-8:
-                raise BridgeError('VECTORIZE_PIXEL_AREA_DIFF: nonintegral polygonal part')
-            mapped = affine_transform(part, matrix)
-            if mapped.is_empty or not mapped.is_valid or not all(math.isfinite(x) for x in mapped.bounds):
-                raise BridgeError('VECTORIZE_MAP_PRECISION: source affine cannot preserve a valid finite region')
-            features.append({'type': 'Feature', 'id': f'region-{index:06d}:part-{part_id}', 'geometry': mapping(mapped),
-                             'properties': {'region_id': index, 'part_id': part_id, 'class_id': label,
-                                            'pixel_count': part_pixels, 'coord_area': part_pixels*abs(determinant)}})
+        for feature in _region_features(polygon, index, label, matrix, determinant):
+            features.append(feature)
             if len(features) > 100000:
                 raise BridgeError('VECTORIZE_NATIVE_PART_LIMIT: at most100000 polygonal native records')
         total = totals[label]; total['pixel_count'] += pixels; total['region_count'] += 1

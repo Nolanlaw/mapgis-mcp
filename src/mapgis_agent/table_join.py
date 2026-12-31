@@ -11,7 +11,10 @@ from pymapgis import reader as native
 
 from .artifacts import begin_bundle,finish_bundle,fail_bundle
 from .attributes import prepare_attribute_schema
-from .core import Bridge,BridgeError,json_text,native_ids,read_native,scalar,sha
+from .core import Bridge
+from .foundation import BridgeError, scalar, sha, strict_json_text as json_text
+from .io.native import native_ids
+from .snapshot import read_native
 from .tables import read_table
 
 

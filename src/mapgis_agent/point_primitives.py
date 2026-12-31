@@ -6,7 +6,7 @@ the remaining32 bytes are the native conservative rectangle. Angles are degrees
 counterclockwise from east. Radius/pen width are drawing millimetres.
 """
 import math,struct
-from .core import BridgeError
+from .foundation import BridgeError
 
 FIELDS={'radius_mm','border_color','filled','start_angle','end_angle'}
 COMMON={'point_type','color','layer','pen_width','radius_mm'}
@@ -53,7 +53,7 @@ def encode(blob,sections,styles):
 
 def decode(blob,reader,sections):
     if reader.shapeType!='POINT' or not reader.point_params['point_type'].isin([2,3]).any():return
-    from .core import native_ids
+    from .io.native import native_ids
     params=reader.point_params.copy()
     for field in FIELDS:params[field]=float('nan')
     for row,identity in enumerate(native_ids(reader)):

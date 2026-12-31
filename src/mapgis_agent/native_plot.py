@@ -1,13 +1,18 @@
 """Native EPS composition through verified winout60/mapdsp60 exports."""
 from __future__ import annotations
-import json,math,re,subprocess
+import math,os,re,shutil,subprocess,winreg
 from contextlib import ExitStack
 from pathlib import Path
 import cv2
 import numpy as np
-from .core import Bridge,BridgeError,json_text,native_ids,read_native,sha
+from .foundation import BridgeError, file_sha, json_text, sha
+from .io.eps_verify import validate_eps
+from .io.native import native_ids
+from .ledger.sqlite_ledger import SQLiteLedger as Bridge
+from .snapshot import read_native
 from .native_backend import KINDS,backend_configuration,_run_child
 from .native_paths import NativePathAlias
+from .native_business.plot_paths import postscript_path
 from .symbol_library import freeze_system_library,snapshot_system_library
 
 # Automatic DCT selection otherwise adds a JPEG generation to EPS/PDF imagery.
@@ -30,26 +35,34 @@ def _view(view: dict) -> dict:
     return view
 
 
-def validate_eps(path: Path,paper: list[float]) -> dict:
-    blob=path.read_bytes()
-    if not blob.startswith(b'%!PS-Adobe-3.0 EPSF-3.0') or not blob.rstrip().endswith(b'%%EOF'):
-        raise BridgeError('EPS_INCOMPLETE: native EPS header/footer missing')
-    match=re.search(rb'%%HiResBoundingBox:\s*([\d.-]+)\s+([\d.-]+)\s+([\d.-]+)\s+([\d.-]+)',blob[:4096])
-    if not match:
-        raise BridgeError('EPS_PAGE: missing native physical bounds')
-    box=[float(x) for x in match.groups()]
-    if any(not math.isfinite(v) for v in box) or abs(box[0])>0.01 or abs(box[1])>0.01 or any(abs(box[i+2]-paper[i]*72/25.4)>0.03 for i in range(2)):
-        raise BridgeError('EPS_PAGE: native page differs from requested paper_mm')
-    return {'sha256':sha(blob),'bytes':len(blob),'hires_bounding_box_pt':box,'native_eps_header_and_eof':True}
+def _installed_ghostscript() -> list[Path]:
+    """Ghostscript from its own Windows installer, newest version first."""
+    folders=[]
+    for name in (r'SOFTWARE\Artifex\GPL Ghostscript',r'SOFTWARE\GPL Ghostscript'):
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,name,0,winreg.KEY_READ|winreg.KEY_WOW64_64KEY) as key:
+                for index in range(winreg.QueryInfoKey(key)[0]):
+                    with winreg.OpenKey(key,winreg.EnumKey(key,index)) as version:
+                        folders.append(Path(winreg.QueryValueEx(version,'GS_DLL')[0]).parent)
+        except OSError:pass
+    folders+=[p/'bin' for p in Path(os.environ.get('ProgramFiles',r'C:\Program Files'),'gs').glob('gs*')]
+    number=lambda folder:[int(v) for v in re.findall(r'\d+',folder.parent.name)]
+    return [folder/'gswin64c.exe' for folder in sorted(folders,key=number,reverse=True)]
 
 
 def _ghostscript(root: Path) -> Path:
+    chosen=os.environ.get('MAPGIS_GHOSTSCRIPT')
+    if chosen:
+        if Path(chosen).is_file():return Path(chosen)
+        raise BridgeError('GHOSTSCRIPT_MISSING: MAPGIS_GHOSTSCRIPT does not point to gswin64c.exe')
     developer=Path(__file__).resolve().parents[2]
-    for base in (root,developer):
-        for relative in ('runtime/ghostscript/bin/gswin64c.exe','work/native-output-runtime/ghostscript/bin/gswin64c.exe'):
-            executable=base/relative
-            if executable.is_file():return executable
-    raise BridgeError('GHOSTSCRIPT_MISSING: restore the packaged output runtime')
+    bundled=[base/relative for base in (root,developer) for relative in
+             ('runtime/ghostscript/bin/gswin64c.exe','work/native-output-runtime/ghostscript/bin/gswin64c.exe')]
+    on_path=shutil.which('gswin64c')
+    for executable in [*bundled,*_installed_ghostscript(),*([Path(on_path)] if on_path else [])]:
+        if executable.is_file():return executable
+    raise BridgeError('GHOSTSCRIPT_MISSING: plots need Ghostscript (free). Install the 64-bit Windows version from '
+                      'https://ghostscript.com/releases/gsdnld.html and try again')
 
 
 def _render_check(executable: Path,folder: Path,eps: Path,paper: list[float],*,dpi:int=72,page:int|None=None) -> dict:
@@ -165,10 +178,11 @@ def prepare_native_plot(bridge: Bridge,layers: list[dict],view: dict,request_id:
         if not isinstance(layer,dict) or set(layer)!={'file','expected_sha256'}:raise BridgeError('PLOT_LAYERS: file and expected_sha256 required')
         path=Path(layer['file']).resolve(strict=True)
         blob,reader,_=read_native(path)
-        if sha(blob)!=layer['expected_sha256']:raise BridgeError('STALE_SOURCE: plot layer changed')
+        digest = sha(blob)
+        if digest!=layer['expected_sha256']:raise BridgeError('STALE_SOURCE: plot layer changed')
         ids=native_ids(reader)
         if len(ids)>1000000:raise BridgeError('PLOT_LAYERS: too many records for one plot')
-        sources.append({'file':str(path),'sha256':sha(blob),'type':reader.shapeType,'count':len(ids)})
+        sources.append({'file':str(path),'sha256':digest,'type':reader.shapeType,'count':len(ids)})
         snapshots.append((blob,reader.shapeType,ids,path.suffix.lower()))
     library,library_sources=freeze_system_library(system_library)
     layer_sources=list(sources);sources+=library_sources
@@ -210,7 +224,7 @@ def prepare_native_plot(bridge: Bridge,layers: list[dict],view: dict,request_id:
         postscript=stage/'candidate.ps'
         with ExitStack() as stack:
             alias=stack.enter_context(NativePathAlias(stage))
-            args=[str(executable),'plot.ps',str(dll.parent),str(alias.path/'layers.txt'),str(alias.path/'view.txt'),str(alias.path/'candidate.ps')]
+            args=[str(executable),'plot.ps',str(dll.parent),str(alias.path/'layers.txt'),str(alias.path/'view.txt'),postscript_path(alias, 'candidate.ps')]
             if library:
                 snapshot_system_library(library,stage);args.append(str(alias.path/'system-library'))
             execution,events=_run_child(args,stage,'native-plot.json')
@@ -218,11 +232,11 @@ def prepare_native_plot(bridge: Bridge,layers: list[dict],view: dict,request_id:
         if len(drawn)!=len(layer_sources) or any(e.get('index')!=i or e.get('kind')!=KINDS[layer_sources[i]['type']] or e.get('records')!=layer_sources[i]['count'] for i,e in enumerate(drawn)):
             raise BridgeError('PLOT_PROTOCOL: native layer receipt differs')
         saved=[e for e in events if e.get('event')=='plot_saved']
-        if len(saved)!=1 or saved[0]['sha256']!=sha(postscript.read_bytes()):raise BridgeError('PLOT_POSTSCRIPT_CHANGED')
+        if len(saved)!=1 or saved[0]['sha256']!=file_sha(postscript):raise BridgeError('PLOT_POSTSCRIPT_CHANGED')
         normalization=normalize_native_ps(ghostscript,stage,postscript,candidate,view['paper_mm'])
         eps=validate_eps(candidate,view['paper_mm'])
         pixels=_render_check(ghostscript,stage,candidate,view['paper_mm'])
-        if any(sha(Path(source['file']).read_bytes())!=source['sha256'] for source in sources):raise BridgeError('STALE_DURING_PLOT')
+        if any(file_sha(source['file'])!=source['sha256'] for source in sources):raise BridgeError('STALE_DURING_PLOT')
         receipt.update(candidate_sha256=eps['sha256'],eps=eps,render_check=pixels,normalization=normalization,native_execution=execution,source_preserved=True)
         with bridge.connect() as db:
             db.execute("UPDATE commands SET state='PREPARED',after_blob=?,receipt=? WHERE id=? AND state='RUNNING'",(candidate.read_bytes(),json_text(receipt),request_id))

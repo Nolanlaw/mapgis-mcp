@@ -15,8 +15,8 @@ jobs:
       OPENBLAS_NUM_THREADS: '1'
       PYTEST_ADDOPTS: -p no:cacheprovider
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Install the project, patched vendored reader, and pinned MCP SDK

@@ -1,6 +1,6 @@
 """Piecewise linear sections from saved native TIN faces, never retriangulated."""
 from __future__ import annotations
-import csv,json,math
+import csv,math
 from pathlib import Path
 from typing import Literal
 import numpy as np
@@ -9,11 +9,11 @@ from shapely import STRtree
 from shapely.geometry import LineString,Point,Polygon,mapping
 
 from .artifacts import begin_bundle,finish_bundle,fail_bundle
-from .core import Bridge,BridgeError,json_text,sha
+from .core import Bridge
+from .foundation import BridgeError, file_sha, sha, strict_json_text as json_text
 from .creation import prepare_creation
 from .grid_analysis import _linear_scale
 from .native_tin import _read_native,_tin_frame
-from .raster import file_sha
 
 
 class ProfileParameters(BaseModel):

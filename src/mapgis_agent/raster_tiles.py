@@ -12,7 +12,7 @@ from rasterio.control import GroundControlPoint
 from rasterio.transform import Affine
 from rasterio.windows import Window
 
-from .core import BridgeError
+from .foundation import BridgeError
 
 DTYPES=('uint8','uint16','uint32','int8','int16','int32','float32','float64')
 HEADER=struct.Struct('<8s7Id')

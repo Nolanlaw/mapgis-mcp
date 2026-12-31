@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 import uuid
 
-from .core import BridgeError,json_text
+from .foundation import BridgeError, strict_json_text as json_text
 
 
 def _remove_link(alias:Path,target:Path):
@@ -39,11 +39,15 @@ class NativePathAlias:
         def literal(value):return "'"+str(value).replace("'","''")+"'"
         script="$ErrorActionPreference='Stop';New-Item -ItemType Junction -Path "+literal(self.path)+' -Target '+literal(self.target)+' | Out-Null'
         encoded=base64.b64encode(script.encode('utf-16le')).decode('ascii')
-        result=subprocess.run([str(powershell),'-NoProfile','-NonInteractive','-EncodedCommand',encoded],
-            capture_output=True,timeout=15,creationflags=subprocess.CREATE_NO_WINDOW)
-        if result.returncode or not self.path.is_junction() or not os.path.samefile(self.path,self.target):
-            raise BridgeError('NATIVE_ALIAS_CREATE: cannot create the owned short path')
-        self._save('OPEN')
+        try:
+            result=subprocess.run([str(powershell),'-NoProfile','-NonInteractive','-EncodedCommand',encoded],
+                capture_output=True,timeout=15,creationflags=subprocess.CREATE_NO_WINDOW)
+            if result.returncode or not self.path.is_junction() or not os.path.samefile(self.path,self.target):
+                raise BridgeError('NATIVE_ALIAS_CREATE: cannot create the owned short path')
+            self._save('OPEN')
+        except BaseException:
+            _remove_link(self.path, self.target)
+            raise
 
     def _save(self,state):
         temporary=self.record.with_suffix('.tmp')

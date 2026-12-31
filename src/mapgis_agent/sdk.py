@@ -9,8 +9,7 @@ from functools import cached_property
 from pathlib import Path
 from uuid import uuid4
 
-
-SURFACES = ('legacy', 'compact', 'hybrid')
+from .registry import SURFACES
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,36 +136,26 @@ class MapGISClient:
         self.root = self.config.root
         self.surface = self.config.surface
 
-    @cached_property
+    @property
     def _bridge(self):
-        from .core import Bridge
-
-        return Bridge(self.root)
-
-    @cached_property
-    def _legacy(self):
-        from .server import _legacy_registry
-        from .workspace import NativeWorkspaces
-
-        return _legacy_registry(self._bridge, NativeWorkspaces(self._bridge))
+        return self._operations.bridge
 
     @cached_property
     def _operations(self):
-        from .mcp_surface import _Operations
+        from .registry.lazy_tools import _Operations
 
-        return _Operations(self._legacy, self.root)
+        return _Operations(None, self.root)
 
     @cached_property
     def _job_dispatch(self):
-        from .mcp_surface import StructuredFastMCP, register_modern_tools
+        from .mcp_surface import create_modern_server
 
-        server = StructuredFastMCP(self._legacy.name)
-        register_modern_tools(server, self._legacy, self._bridge, 'compact')
+        server = create_modern_server(self._operations, 'compact')
         return server._tool_manager.get_tool('mapgis_execute')
 
     @staticmethod
     def _run(tool, arguments) -> dict:
-        from .mcp_surface import _Operations
+        from .registry.lazy_tools import _Operations
 
         try:
             asyncio.get_running_loop()
@@ -191,7 +180,7 @@ class MapGISClient:
         if type(async_job) is not bool or not isinstance(arguments, dict):
             raise ValueError('INVALID_TOOL_ARGUMENTS: expected a Boolean async_job and an arguments object')
         if async_job:
-            from .mcp_surface import _validate
+            from .registry.lazy_tools import _validate
 
             values = dict(op_id=op_id, arguments=arguments, async_job=True, request_id=request_id)
             _validate(self._job_dispatch, values)

@@ -10,7 +10,8 @@ from openpyxl import Workbook,load_workbook
 from openpyxl.styles import Font,Border,Side
 
 from .artifacts import begin_bundle,finish_bundle,fail_bundle
-from .core import Bridge,BridgeError,json_text,sha
+from .core import Bridge
+from .foundation import BridgeError, sha, strict_json_text as json_text
 from .creation import prepare_creation
 
 

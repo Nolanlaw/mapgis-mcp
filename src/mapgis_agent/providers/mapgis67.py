@@ -4,8 +4,8 @@ from pathlib import Path
 import sys
 
 from ..abi_profiles import probe_installation
-from ..core import BridgeError
-from ..native_backend import backend_configuration
+from ..foundation import BridgeError
+from .. import native_backend
 from ..object_store import file_sha256
 from .base import MapGISProvider, operation_backend
 
@@ -41,12 +41,15 @@ class MapGIS67Provider(MapGISProvider):
         native_enabled = config.get('native_backend_legacy_dep_compatibility') is True
         native_status = 'NOT_CONFIGURED' if not installation else 'NOT_PROBED'
         native_ready = False
+        license_status = None
         if installation:
             try:
-                backend_configuration(root)
+                native_backend.backend_configuration(root, start_license_server=False)
             except (BridgeError, OSError) as exc:
                 native_status = str(exc).split(':', 1)[0] if isinstance(exc, BridgeError) else 'NATIVE_RUNTIME'
             else:
+                observed = native_backend.probe_license_server(config)
+                license_status = {key: observed[key] for key in ('running', 'listening')}
                 native_ready = abi['capabilities']['native_saved_file'] and sys.platform == 'win32'
                 native_status = 'READY_FOR_ISOLATED_CALL' if native_ready else 'ABI_NOT_CERTIFIED'
 
@@ -67,7 +70,7 @@ class MapGIS67Provider(MapGISProvider):
             'capabilities': {
                 'abi': abi,
                 'native_saved_file': {'available': native_ready, 'configuration_enabled': native_enabled,
-                                      'status': native_status},
+                                      'status': native_status, 'license_server': license_status},
                 'com': {'available': com_ready, 'exact_library_matches': libraries,
                         'activation': 'CHECKED_PER_CALL'},
                 'private_ui': {'available': any(private_modules.values()), 'configuration_enabled': ui_enabled,

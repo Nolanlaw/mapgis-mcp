@@ -9,8 +9,8 @@ import numpy as np
 import scipy
 from scipy.spatial.transform import Rotation
 import pyproj
-from .core import BridgeError,json_text,sha
-from .raster import GroundControlPoint,fit_affine,AffineFitError
+from .foundation import BridgeError, json_text, sha
+from .raster import GroundControlPoint, fit_affine, AffineFitError
 
 MODELS={'translation2d':(2,1,2),'similarity2d':(2,2,4),'affine2d':(2,3,6),
         'translation3d':(3,1,3),'similarity3d':(3,3,7)}
@@ -54,10 +54,7 @@ def _proj_angles(rotation):
     raise BridgeError('CONTROL_PROJ_EXPORT_CONVENTION: no verified exact Euler representation in the installed PROJ runtime')
 
 
-def fit_control_transform(model,controls,coordinate_frame,max_fit_error,*,checkpoints=None,max_checkpoint_error=None,points=None,direction='forward'):
-    if not isinstance(model,str) or model not in MODELS:raise BridgeError('CONTROL_MODEL: translation2d, similarity2d, affine2d, translation3d or similarity3d required')
-    dimension,minimum,parameters=MODELS[model]
-    frame=coordinate_frame
+def _validate_frame(frame, dimension, max_fit_error, max_checkpoint_error):
     if not isinstance(frame,dict) or set(frame)-{'kind','unit','axis_order','source_name','target_name'} or not {'kind','unit','axis_order'}<=set(frame):raise BridgeError('CONTROL_FRAME')
     if any(not isinstance(frame[k],str) for k in ('kind','unit','axis_order')):raise BridgeError('CONTROL_FRAME')
     kinds={'planar'} if dimension==2 else {'cartesian','geocentric'}
@@ -67,8 +64,9 @@ def fit_control_transform(model,controls,coordinate_frame,max_fit_error,*,checkp
     for value,label in [(max_fit_error,'CONTROL_FIT_TOLERANCE'),(max_checkpoint_error,'CONTROL_CHECKPOINT_TOLERANCE')]:
         if label=='CONTROL_CHECKPOINT_TOLERANCE' and value is None:continue
         if type(value) not in (int,float) or not math.isfinite(value) or value<=0:raise BridgeError(label+': positive finite tolerance in declared coordinate units required')
-    x,y=_pairs(controls,dimension,minimum);checks=[] if checkpoints is None else checkpoints
-    cx,cy=_pairs(checks,dimension)
+
+
+def _check_independence(x, cx):
     identities=set(map(tuple,x));heldout=set()
     if len(identities)!=len(x):raise BridgeError('CONTROL_DUPLICATE: source control coordinates must be unique')
     for p in cx:
@@ -76,50 +74,86 @@ def fit_control_transform(model,controls,coordinate_frame,max_fit_error,*,checkp
         if identity in identities:raise BridgeError('CONTROL_CHECKPOINT_REUSED: a fitting control is not an independent check')
         if identity in heldout:raise BridgeError('CONTROL_CHECKPOINT_DUPLICATE')
         heldout.add(identity)
-    if max_checkpoint_error is not None and not len(cx):raise BridgeError('CONTROL_CHECKPOINTS_REQUIRED')
-    if direction not in {'forward','inverse'}:raise BridgeError('CONTROL_DIRECTION')
-    points=[] if points is None else points
-    if not isinstance(points,list) or len(points)>100000:raise BridgeError('CONTROL_QUERY_COUNT')
-    query=np.asarray([_coordinates(p,dimension) for p in points],dtype=float).reshape(-1,dimension)
-    try:
-        with np.errstate(over='raise',invalid='raise',divide='raise'):
-            rotation=np.eye(dimension);scale=1.;linear=np.eye(dimension);rank=0
-            if model.startswith('translation'):
-                translation=(y-x).mean(axis=0);solver='NumPy mean of paired Cartesian displacements'
-                rank=int(np.linalg.matrix_rank(x-x[0])) if len(x)>1 else 0
-            else:
-                xmean=x.mean(axis=0);ymean=y.mean(axis=0);xcenter=x-xmean;ycenter=y-ymean
-                xspan=float(np.max(np.abs(xcenter)));yspan=float(np.max(np.abs(ycenter)))
-                if xspan==0 or yspan==0:raise BridgeError('CONTROL_DEGENERATE: nonzero spread required in both frames')
-                xn=xcenter/xspan;yn=ycenter/yspan;rank=int(np.linalg.matrix_rank(xn));target_rank=int(np.linalg.matrix_rank(yn))
-                if rank<(2 if dimension==3 or model=='affine2d' else 1) or target_rank<(2 if dimension==3 or model=='affine2d' else 1):raise BridgeError('CONTROL_DEGENERATE: requested model is not identifiable')
-                if model=='similarity2d':
-                    design=np.empty((2*len(x),2));design[0::2]=np.column_stack((xn[:,0],-xn[:,1]));design[1::2]=np.column_stack((xn[:,1],xn[:,0]))
-                    coefficients,_,fitted_rank,_=np.linalg.lstsq(design,yn.reshape(-1),rcond=None)
-                    if fitted_rank!=2:raise BridgeError('CONTROL_DEGENERATE')
-                    a,b=coefficients*yspan/xspan;linear=np.array([[a,-b],[b,a]]);scale=float(math.hypot(a,b))
-                    if scale==0:raise BridgeError('CONTROL_SINGULAR')
-                    rotation=linear/scale;translation=ymean-linear@xmean;solver='NumPy centered least squares, proper2D similarity'
-                elif model=='affine2d':
-                    fitted=fit_affine([GroundControlPoint(*a,*b) for a,b in zip(xn,yn)])
-                    linear=np.array([[fitted.a,fitted.b],[fitted.d,fitted.e]])*yspan/xspan
-                    translation=ymean+yspan*np.array([fitted.c,fitted.f])-linear@xmean
-                    solver='Existing vendored stratigraphic_amenity fit_affine on centered, normalized coordinates'
-                else:
-                    fitted,_=Rotation.align_vectors(yn,xn);rotation=fitted.as_matrix()
-                    scale=float(np.sum(yn*fitted.apply(xn))/np.sum(xn*xn)*yspan/xspan)
-                    if scale<=0:raise BridgeError('CONTROL_SINGULAR: positive scale required')
-                    linear=scale*rotation;translation=ymean-linear@xmean;solver='SciPy Rotation.align_vectors Kabsch plus least-squares positive uniform scale'
-            if np.linalg.matrix_rank(linear)!=dimension:raise BridgeError('CONTROL_SINGULAR')
-            matrix=np.eye(dimension+1);matrix[:dimension,:dimension]=linear;matrix[:dimension,-1]=translation;inverse=np.linalg.inv(matrix)
-            predicted=_apply(x,linear,translation);fit=_statistics(predicted,y)
-            if fit['max_error']>max_fit_error:raise BridgeError('CONTROL_FIT_RESIDUAL: fit exceeds declared coordinate-unit tolerance')
-            independent=_statistics(_apply(cx,linear,translation),cy) if len(cx) else None
-            if independent and max_checkpoint_error is not None and independent['max_error']>max_checkpoint_error:raise BridgeError('CONTROL_CHECKPOINT_RESIDUAL')
-            reverse=_apply(predicted,inverse[:dimension,:dimension],inverse[:dimension,-1]);roundtrip=float(np.max(np.linalg.norm(reverse-x,axis=1)))
-            requested=matrix if direction=='forward' else inverse;output=_apply(query,requested[:dimension,:dimension],requested[:dimension,-1])
-            if any(not np.all(np.isfinite(a)) for a in (matrix,inverse,output)):raise BridgeError('CONTROL_NUMERIC_RANGE')
-    except (FloatingPointError,np.linalg.LinAlgError,AffineFitError) as exc:raise BridgeError('CONTROL_NUMERIC_RANGE: model cannot be solved reliably for these coordinates') from exc
+
+
+def _design_diagnostics(model, xn):
+    """Singular values in isotropic units, without whitening away a thin axis."""
+    count, dimension = xn.shape
+    translations = np.tile(np.eye(dimension), (count, 1))
+    if model == 'affine2d':
+        design = np.kron(np.column_stack((xn, np.ones(count))), np.eye(2))
+    elif model == 'similarity3d':
+        # The infinitesimal rotation columns are e_i cross X. A proper
+        # rotation of the output basis does not change the singular values.
+        rotations = np.cross(np.eye(3), xn[:, None, :]).transpose(0, 2, 1)
+        design = np.column_stack((translations, rotations.reshape(-1, 3), xn.ravel()))
+    elif model == 'similarity2d':
+        rotation = np.column_stack((-xn[:, 1], xn[:, 0]))
+        design = np.column_stack((translations, rotation.ravel(), xn.ravel()))
+    else:
+        design = translations
+    values = np.linalg.svd(design, compute_uv=False)
+    condition = float(values[0] / values[-1])
+    ill = condition > 1e5
+    return {
+        'design_condition_number': condition,
+        'control_singular_values': np.linalg.svd(xn, compute_uv=False).tolist(),
+        'geometry_conditioning': 'ILL_CONDITIONED' if ill else 'WELL_CONDITIONED',
+        'warnings': ['Nearly collinear/coplanar controls. Extrapolation is sensitive to measurement error.'] if ill else [],
+    }
+
+
+def _solve(model, x, y, dimension):
+    rotation=np.eye(dimension);scale=1.;linear=np.eye(dimension);rank=0
+    if model.startswith('translation'):
+        translation=(y-x).mean(axis=0);solver='NumPy mean of paired Cartesian displacements'
+        rank=int(np.linalg.matrix_rank(x-x[0])) if len(x)>1 else 0
+        centered = x - x.mean(axis=0)
+        span = np.max(np.abs(centered))
+        xn = centered / span if span else centered
+    else:
+        xmean=x.mean(axis=0);ymean=y.mean(axis=0);xcenter=x-xmean;ycenter=y-ymean
+        xspan=float(np.max(np.abs(xcenter)));yspan=float(np.max(np.abs(ycenter)))
+        if xspan==0 or yspan==0:raise BridgeError('CONTROL_DEGENERATE: nonzero spread required in both frames')
+        xn=xcenter/xspan;yn=ycenter/yspan;rank=int(np.linalg.matrix_rank(xn));target_rank=int(np.linalg.matrix_rank(yn))
+        if rank<(2 if dimension==3 or model=='affine2d' else 1) or target_rank<(2 if dimension==3 or model=='affine2d' else 1):raise BridgeError('CONTROL_DEGENERATE: requested model is not identifiable')
+        if model=='similarity2d':
+            design=np.empty((2*len(x),2));design[0::2]=np.column_stack((xn[:,0],-xn[:,1]));design[1::2]=np.column_stack((xn[:,1],xn[:,0]))
+            coefficients,_,fitted_rank,_=np.linalg.lstsq(design,yn.reshape(-1),rcond=None)
+            if fitted_rank!=2:raise BridgeError('CONTROL_DEGENERATE')
+            a,b=coefficients*yspan/xspan;linear=np.array([[a,-b],[b,a]]);scale=float(math.hypot(a,b))
+            if scale==0:raise BridgeError('CONTROL_SINGULAR')
+            rotation=linear/scale;translation=ymean-linear@xmean;solver='NumPy centered least squares, proper2D similarity'
+        elif model=='affine2d':
+            fitted=fit_affine([GroundControlPoint(*a,*b) for a,b in zip(xn,yn)])
+            linear=np.array([[fitted.a,fitted.b],[fitted.d,fitted.e]])*yspan/xspan
+            translation=ymean+yspan*np.array([fitted.c,fitted.f])-linear@xmean
+            solver='Existing vendored stratigraphic_amenity fit_affine on centered, normalized coordinates'
+        else:
+            fitted,_=Rotation.align_vectors(yn,xn);rotation=fitted.as_matrix()
+            scale=float(np.sum(yn*fitted.apply(xn))/np.sum(xn*xn)*yspan/xspan)
+            if scale<=0:raise BridgeError('CONTROL_SINGULAR: positive scale required')
+            linear=scale*rotation;translation=ymean-linear@xmean;solver='SciPy Rotation.align_vectors Kabsch plus least-squares positive uniform scale'
+    if np.linalg.matrix_rank(linear)!=dimension:raise BridgeError('CONTROL_SINGULAR')
+    return linear, translation, rotation, scale, solver, rank, _design_diagnostics(model, xn)
+
+
+def _verify_checks(model, diagnostics, independent, tolerance):
+    if model in {'similarity3d', 'affine2d'} and diagnostics['geometry_conditioning'] == 'ILL_CONDITIONED':
+        if independent is None or tolerance is None or independent['max_error'] > tolerance:
+            raise BridgeError(
+                'CONTROL_ILL_CONDITIONED: nearly collinear/coplanar control geometry '
+                f"(design_condition_number={diagnostics['design_condition_number']:.12g}). "
+                'Independent checkpoints passing an explicit max_checkpoint_error are required.'
+            )
+    if tolerance is not None:
+        if independent is None:
+            raise BridgeError('CONTROL_CHECKPOINTS_REQUIRED')
+        if independent['max_error'] > tolerance:
+            raise BridgeError('CONTROL_CHECKPOINT_RESIDUAL')
+
+
+def _export_parameters(model, dimension, frame, translation, linear, rotation, scale):
     values={'translation':translation.tolist()};native_transform=None;native_chain=[];pipeline=None
     if model!='affine2d':
         values|={'scale':scale,'rotation_matrix':rotation.tolist()}
@@ -145,6 +179,35 @@ def fit_control_transform(model,controls,coordinate_frame,max_fit_error,*,checkp
         for rotation,scales,offset in [(v,[1.,1.],[0.,0.]),(u,[float(singular[0]),float(singular[1]*left*right)],translation.tolist())]:
             native_chain.append({'translation':offset,'scale':scales,'rotation_degrees':math.degrees(math.atan2(rotation[1,0],rotation[0,0])),
                 'order':['scale','rotate','translate'],'coordinate_frame':'source'})
+    return values, native_transform, native_chain, pipeline
+
+
+def fit_control_transform(model,controls,coordinate_frame,max_fit_error,*,checkpoints=None,max_checkpoint_error=None,points=None,direction='forward'):
+    if not isinstance(model,str) or model not in MODELS:raise BridgeError('CONTROL_MODEL: translation2d, similarity2d, affine2d, translation3d or similarity3d required')
+    dimension,minimum,parameters=MODELS[model]
+    frame=coordinate_frame
+    _validate_frame(frame, dimension, max_fit_error, max_checkpoint_error)
+    x,y=_pairs(controls,dimension,minimum);checks=[] if checkpoints is None else checkpoints
+    cx,cy=_pairs(checks,dimension)
+    _check_independence(x, cx)
+    if direction not in {'forward','inverse'}:raise BridgeError('CONTROL_DIRECTION')
+    points=[] if points is None else points
+    if not isinstance(points,list) or len(points)>100000:raise BridgeError('CONTROL_QUERY_COUNT')
+    query=np.asarray([_coordinates(p,dimension) for p in points],dtype=float).reshape(-1,dimension)
+    try:
+        with np.errstate(over='raise',invalid='raise',divide='raise'):
+            linear, translation, rotation, scale, solver, rank, diagnostics = _solve(model, x, y, dimension)
+            matrix=np.eye(dimension+1);matrix[:dimension,:dimension]=linear;matrix[:dimension,-1]=translation;inverse=np.linalg.inv(matrix)
+            predicted=_apply(x,linear,translation);fit=_statistics(predicted,y)
+            independent=_statistics(_apply(cx,linear,translation),cy) if len(cx) else None
+            _verify_checks(model, diagnostics, independent, max_checkpoint_error)
+            if fit['max_error']>max_fit_error:raise BridgeError('CONTROL_FIT_RESIDUAL: fit exceeds declared coordinate-unit tolerance')
+            reverse=_apply(predicted,inverse[:dimension,:dimension],inverse[:dimension,-1]);roundtrip=float(np.max(np.linalg.norm(reverse-x,axis=1)))
+            requested=matrix if direction=='forward' else inverse;output=_apply(query,requested[:dimension,:dimension],requested[:dimension,-1])
+            if any(not np.all(np.isfinite(a)) for a in (matrix,inverse,output)):raise BridgeError('CONTROL_NUMERIC_RANGE')
+    except (FloatingPointError,np.linalg.LinAlgError,AffineFitError) as exc:raise BridgeError('CONTROL_NUMERIC_RANGE: model cannot be solved reliably for these coordinates') from exc
+    values, native_transform, native_chain, pipeline = _export_parameters(
+        model, dimension, frame, translation, linear, rotation, scale)
     result={'schema':'mapgis-agent/control-transform/1','model':model,'dimension':dimension,'coordinate_frame':dict(frame),
         'parameters':values,'matrix':matrix.tolist(),'inverse_matrix':inverse.tolist(),'matrix_convention':'homogeneous column vectors: target = matrix @ [source,1]',
         'fit':fit,'degrees_of_freedom':dimension*len(x)-parameters,'normalized_source_control_rank':rank,
@@ -154,6 +217,7 @@ def fit_control_transform(model,controls,coordinate_frame,max_fit_error,*,checkp
         'native_subset_transform':native_transform,'native_subset_transforms':native_chain,'proj_pipeline':pipeline,
         'runtime':{'solver':solver,'numpy':np.__version__,'scipy':scipy.__version__,'pyproj':pyproj.__version__,'proj':pyproj.proj_version_str},
         'scope':'Cartesian fitted model only. Not a native MapGIS transformation-file writer, a global extrapolation-accuracy guarantee or geographic-degree transformation.2D native_subset_transform retains existing metadata/styles and acts in the declared source units.3D results do not establish native3D-file editing.'}
+    result.update(diagnostics)
     if dimension==2:result['affine_matrix']=[*linear[0],*linear[1],*translation]
     result['control_fingerprint']=sha(json_text({'model':model,'controls':controls,'coordinate_frame':frame}).encode('utf8'))
     return result

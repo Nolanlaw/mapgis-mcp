@@ -6,7 +6,8 @@ from shapely import get_coordinates
 from shapely.geometry import LineString, Point, shape
 from shapely.ops import substring, nearest_points
 from shapely.errors import GEOSException
-from .core import BridgeError, native_ids
+from .foundation import BridgeError
+from .io.native import native_ids
 
 
 def prepare_resize(parameters,reader):

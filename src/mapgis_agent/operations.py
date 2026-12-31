@@ -2,10 +2,15 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from functools import cache
+from functools import cache, lru_cache
 import json
+from hashlib import sha256
+from math import log1p
 from pathlib import Path
 import re
+from unicodedata import normalize
+
+from .registry.schemas import input_schema
 
 
 # Freeze descriptions with the Python revision that registered the tools.
@@ -71,10 +76,42 @@ _CATALOG.extend({'id': identity, 'name': title, 'module': module, 'parameters': 
                 for identity, (tool, module, title, scope) in _SPRINT4.items())
 _BY_ID = {item['id']: item for item in _CATALOG}
 
+# A searchable route for the existing MapPlan builtin and direct MCP tool.
+# Keep the unfiltered, versioned catalog stable for its 177-entry consumers.
+_BY_ID['work.copy'] = {
+    'id': 'work.copy', 'name': '创建安全工作副本 / make work copy', 'module': 'files',
+    'execution': {'kind': 'mcp', 'tool': 'mapgis_make_work_copy'},
+    'parameters': {'source': 'Saved native WT/WL/WP', 'request_id': 'Stable request identifier'},
+    'validation': 'FILE_TESTED', 'validation_scope': 'Copy the source into the project without modifying it.',
+}
+
 # Synonyms are bound to actual catalog entries. The ordered IDs favour the
 # most direct operation within each concept while lexical matches still rank.
 _CONCEPTS = (
-    (('b过程', '拓扑造区', '造区', 'polygonize', 'polygonise'),
+    (('点文件', '线文件', '区文件', '读取文件', '几何属性', '文件信息', '读取点', 'inspect', 'file inspection'),
+     ('file.inspect', 'file.features')),
+    (('分页', '读要素', '读取要素', '物理记录', '物理编号', 'physical records', 'physical ids',
+      'page features', 'read features'), ('file.features', 'file.inspect')),
+    (('工作副本', '副本', '安全复制', '备份原件', 'work copy', 'working copy', 'safe copy'), ('work.copy',)),
+    (('属性补丁', '补丁', '属性赋值', '字段赋值', '批量赋值', '修改属性', 'patch', 'update attributes',
+      'field values'), ('file.patch', 'attributes.values')),
+    (('差异', '文件比较', '比较', '文件对比', 'diff', 'compare files'), ('file.compare',)),
+    (('面拓扑', '弧段', '共享弧', '拓扑弧', 'shared arcs', 'topology arcs', 'wp arcs'), ('topology.arcs',)),
+    (('伴生', '旁车', '原生图层', 'sidecar', 'wkt2', '4528', '4549'), ('crs.modern_create', 'projection.point')),
+    (('假东距', '带号混用', '图例一致性', '国标色表', '图例', '40m', 'false easting',
+      'gb/t 958', 'dz/t 0179', '958', '0179', 'legend audit'), ('drc.audit',)),
+    (('椭球', '类型库', 'sdk 流', 'proj60', 'ellipsoid', 'sdk flow', 'com'), ('native.sdk_flow',)),
+    (('dll', 'l2', 'read_4x', 'read_5x', '投影参数', '命名 dll'), ('native.l2_probe',)),
+    (('字段字典', '字段校验', '图幅校验', 'schema', 'validate sheets'), ('dbs.multisheet_validate', 'attributes.schema')),
+    (('图库索引', '图库账本', 'sheet index'), ('dbs.multisheet_build',)),
+    (('中点缝合', '接边报告', 'stitch', 'seam matching'), ('dbs.multisheet_edge_match',)),
+    (('监督分类', 'supervised classification'), ('raster.supervised',)),
+    (('组合异常', '多元素', 'multi-element'), ('geochemistry.combination',)),
+    (('坐标点', '单点投影', 'project point'), ('projection.point',)),
+    (('投影转换', 'reproject'), ('projection.transform', 'projection.point')),
+    (('最小曲率', 'minimum curvature'), ('section.drillhole_workflow', 'geology.borehole_trajectory',
+                                       'geology.section_workflow')),
+    (('b过程', '拓扑造区', '造区', '线转区', '线变区', '变成区', '转成区', 'polygonize', 'polygonise'),
      ('topology.build_areas', 'vector.process', 'topology.node', 'topology.trim_dangles')),
     (('图切剖面', '剖面', 'section', 'profile'),
      ('terrain.tin_profile', 'section.drillhole_workflow', 'geology.borehole_chart', 'geology.apparent_dip', 'terrain.line_of_sight')),
@@ -100,23 +137,25 @@ _CONCEPTS = (
     (('命名dll', 'l2 probe', 'projection block'), ('native.l2_probe',)),
     (('wt文件头', 'mapsuvl67', 'survey wt header'), ('native.survey_wt_normalize',)),
     (('符号库', '子图库', '色表', 'symbol', 'palette'), ('style.library', 'native.legend', 'style.annotation')),
-    (('地质质检', '制图质检', 'drc', 'lvs'), ('drc.audit',)),
-    (('注记避让', 'label', 'annotation'), ('labels.place',)),
-    (('视觉预览', 'preview', '热图'), ('preview.render',)),
-    (('飞行记录仪', '黑匣子', 'fdr'), ('fdr.export',)),
-    (('安装探测', '进程兼容', 'abi'), ('abi.probe',)),
+    (('地质质检', '制图质检', '质检', 'drc', 'lvs'), ('drc.audit',)),
+    (('拓扑检查', '检查拓扑', '拓扑错误', '压盖', '重叠', '缝隙', '自相交', 'overlaps', 'gaps', 'self-intersection'),
+     ('drc.audit', 'topology.trim_dangles', 'topology.node')),
+    (('拓扑', 'topology'), ('topology.build_areas', 'drc.audit', 'topology.node', 'topology.arcs')),
+    (('shp', 'shapefile', 'geojson', 'gpkg', '格式转换', '转换格式'), ('exchange.vector', 'exchange.import')),
+    (('合并图层', '图层合并', '合并文件', '合并点文件', '合并线文件', '合并区文件', 'merge layers', 'merge files'),
+     ('native.append', 'library.seams')),
+    (('花纹', '图案', '填充', '线型', 'pattern', 'hatch'), ('style.library', 'style.classify')),
+    (('注记避让', '标注避让', '避让', 'label', 'annotation', 'pflp', 'label placement'), ('labels.place',)),
+    (('视觉预览', '预览', 'preview', '热图', '像素差异', '300dpi', '300 dpi'), ('preview.render',)),
+    (('飞行记录仪', '黑匣子', '脱敏', 'fdr', 'redacted evidence', 'redact'), ('fdr.export',)),
+    (('安装探测', '进程兼容', '分级探测', 'abi', 'compatibility tier'), ('abi.probe',)),
+    (('本机能力', '能力发现', '本机环境', 'runtime capabilities', 'available providers'),
+     ('provider.inspect', 'abi.probe')),
     (('跨软件', '互操作', 'arcgis pro', 'surpac', 'coreldraw', 'qgis gpkg', 'geosciml-lite'),
      ('interchange.export',)),
     (('交接包核验', 'interchange verify', 'verify interchange'), ('interchange.verify',)),
     (('provider', 'provider 探测', '多代际', 'mapgis 10.x'), ('provider.inspect',)),
 )
-_ALIAS_POSTINGS = {alias: {identity: max(5, 23 - 3 * rank) for rank, identity in enumerate(ids)}
-                   for aliases, ids in _CONCEPTS for alias in aliases}
-_DOCUMENTS = {
-    item['id']: (item['id'].casefold(), item['name'].casefold(), item['module'].casefold(),
-                 item['execution'].get('tool', '').casefold(), json.dumps(item, ensure_ascii=False).casefold())
-    for item in _CATALOG
-}
 
 _EXAMPLE_HASH = 'a' * 64
 _LINE_PATH = 'C:/mapgis-project/work/lines.wl'
@@ -164,13 +203,27 @@ def _workflow(relative: str) -> dict:
 
 
 def _environment(root: str | Path) -> tuple[dict, Path | None, dict[str, str]]:
-    config_path = Path(root) / "config.local.json"
-    config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
-    program = Path(config["mapgis_installation"]) / "program" if config.get("mapgis_installation") else None
+    path = Path(root).resolve() / 'config.local.json'
+    try:
+        # Path.read_text on Python 3.12 folds CRLF. Single-line UTF-8 round
+        # trips exactly; preserve original line endings for multiline configs.
+        text = path.read_text(encoding='utf-8')
+        raw = path.read_bytes() if '\n' in text else text.encode('utf-8')
+    except FileNotFoundError:
+        raw = b'{}'
+    return _load_environment(sha256(raw).digest(), raw)
+
+
+@lru_cache(maxsize=64)
+def _load_environment(digest: bytes, raw: bytes) -> tuple[dict, Path | None, dict[str, str]]:
+    # Parse the very snapshot hashed above, including during atomic config replacement.
+    config = json.loads(raw.decode('utf-8'))
+    program = Path(config['mapgis_installation']) / 'program' if config.get('mapgis_installation') else None
     private_modules = {}
     if config.get('native_general_private_ui') is True:
-        from .private_control import _profile
-        private_modules = {value['executable'].casefold(): key for key, value in _profile()['modules'].items()}
+        profile = Path(__file__).with_name('data') / 'private-ui-profile.json'
+        modules = json.loads(profile.read_bytes())['modules']
+        private_modules = {value['executable'].casefold(): key for key, value in modules.items()}
     return config, program, private_modules
 
 
@@ -255,12 +308,18 @@ def operation_defaults(item: dict) -> dict:
     return defaults
 
 
-def describe_operation(root: str | Path, operation_id: str) -> dict:
+def resolve_operation_execution(root: str | Path, operation_id: str) -> tuple[dict, dict, dict]:
+    """Resolve the effective route and selectors without expanding discovery metadata."""
     item = _BY_ID.get(operation_id)
     if item is None:
         raise ValueError(f"UNKNOWN_OPERATION: {operation_id}")
+    item = item | _execution(item, *_environment(root))
+    return item, item['execution'], operation_defaults(item)
+
+
+def describe_operation(root: str | Path, operation_id: str) -> dict:
+    item, execution, defaults = resolve_operation_execution(root, operation_id)
     result = deepcopy(item)
-    result.update(_execution(item, *_environment(root)))
     result.update(op_version=item.get('op_version', '1.0'),
                   coverage_scope=item.get('validation_scope', item.get('scope', 'See output_checks and parameters')),
                   version='6.7; live editor requires exact supported build')
@@ -270,20 +329,8 @@ def describe_operation(root: str | Path, operation_id: str) -> dict:
     if operation_id in _EXAMPLES:
         result['example_arguments'] = deepcopy(_EXAMPLES[operation_id])
     elif result['executable_by_mcp']:
-        name = result['execution']['tool']
-        if operation_id in _SPRINT2:
-            from .mcp_surface import _sprint2_tools
-            schema = _sprint2_tools(Path(root))[name].parameters
-        elif operation_id in _SPRINT3:
-            from .mcp_surface import _sprint3_tools
-            schema = _sprint3_tools(Path(root))[name].parameters
-        elif operation_id in _SPRINT4:
-            from .mcp_surface import _sprint4_tools
-            schema = _sprint4_tools(Path(root))[name].parameters
-        else:
-            from .server import registered_input_schemas
-            schema = registered_input_schemas().get(name)
-        result['example_arguments'] = (example_from_schema(schema) | operation_defaults(result)) if schema else {}
+        schema = input_schema(execution['tool'])
+        result['example_arguments'] = (example_from_schema(schema) | defaults) if schema else {}
     else:
         result['example_arguments'] = {
             key: value if isinstance(value, (dict, list, int, float, bool)) else '<' + key + '>'
@@ -294,45 +341,95 @@ def describe_operation(root: str | Path, operation_id: str) -> dict:
     return result
 
 
-def _concept_postings(term: str) -> dict[str, int]:
-    if term in _ALIAS_POSTINGS:
-        return _ALIAS_POSTINGS[term]
+_WORDS = re.compile(r'[a-z0-9]+(?:[._-][a-z0-9]+)*|[\u3400-\u9fff]+')
+_PARTS = re.compile(r'[._-]')
+_STOP = {'mapgis', 'the', 'and', 'or', 'of', 'for', 'to', 'with', 'in', 'on', 'an', 'is', 'a'}
+# Boundary checks prevent accidental Latin substring matches (COM in compare).
+# Han text can be adjacent to an identifier or contain multiple concepts.
+_ALIASES = tuple((re.compile('|'.join(
+    (r'(?<![a-z0-9])' if alias[0].isascii() else '') + re.escape(alias) +
+    (r'(?![a-z0-9])' if alias[-1].isascii() else '')
+    for alias in sorted(aliases, key=len, reverse=True))), targets)
+    for aliases, targets in _CONCEPTS)
+
+
+def _tokens(text: str):
+    for token in _WORDS.findall(text):
+        if token.isascii():
+            yield token
+            if _PARTS.search(token):
+                yield from _PARTS.split(token)
+        else:
+            yield token
+            for i in range(len(token) - 1):
+                yield token[i:i+2]
+
+
+@cache
+def _index():
+    """Inverted postings with field boosts and bounded inverse document frequency."""
     postings = {}
-    if re.search(r'[\u3400-\u9fff]', term):
-        for alias, matches in _ALIAS_POSTINGS.items():
-            if alias in term and re.search(r'[\u3400-\u9fff]', alias):
-                for identity, score in matches.items():
-                    postings[identity] = max(score, postings.get(identity, 0))
+    for identity, item in _BY_ID.items():
+        fields = ((item['name'], 11), (identity, 10), (item['execution'].get('tool', ''), 7),
+                  (item['module'], 6), (json.dumps(item, ensure_ascii=False), 2))
+        for text, weight in fields:
+            for word in set(_tokens(text.casefold())) - _STOP:
+                if len(word) > 1:
+                    postings.setdefault(word, {}).setdefault(identity, weight)
+    for rows in postings.values():
+        rarity = min(2.0, 0.5 + 0.4 * log1p(len(_BY_ID) / len(rows)))
+        for identity, weight in rows.items():
+            rows[identity] = weight * rarity
     return postings
 
 
-def _rank(item: dict, terms: list[tuple[str, dict[str, int]]], phrase: str) -> int | None:
-    identity, title, module, tool, body = _DOCUMENTS[item['id']]
-    score = 0
-    for term, synonyms in terms:
-        lexical = next((weight for text, weight in ((title, 14), (identity, 12), (module, 8), (tool, 6), (body, 2))
-                        if term in text), 0)
-        semantic = synonyms.get(identity, 0)
-        if not (lexical or semantic):
-            return None
-        score += lexical + semantic
-    if phrase:
-        score += 100 if phrase == identity else 10 if phrase in title else 0
-    return score
+def _rank(phrase: str) -> dict[str, float]:
+    scores = {}
+    cooccurrence = {}
+    for pattern, targets in _ALIASES:
+        match = pattern.search(phrase)
+        if match:
+            # Count a concept once even when the user supplies several synonyms.
+            boost = 65 + min(len(match[0]), 12) + 12 * (match[0] == phrase)
+            for rank, identity in enumerate(targets):
+                scores[identity] = scores.get(identity, 0) + boost - 7 * rank
+                cooccurrence[identity] = cooccurrence.get(identity, 0) + 1
+
+    index = _index()
+    terms = set(_WORDS.findall(phrase))
+    fuzzy = {}
+    for term in sorted(set(_tokens(phrase)) - _STOP):
+        for identity, weight in index.get(term, {}).items():
+            if not term.isascii() and term not in terms:
+                # Overlapping character pairs are weak evidence, not independent words.
+                fuzzy[identity] = min(8, fuzzy.get(identity, 0) + (2 if weight >= 6 else 1))
+            else:
+                scores[identity] = scores.get(identity, 0) + weight
+                cooccurrence[identity] = cooccurrence.get(identity, 0) + 1
+    for identity, value in fuzzy.items():
+        if identity in scores or value >= 3:
+            scores[identity] = scores.get(identity, 0) + value
+    for identity in scores:
+        matches = cooccurrence.get(identity, 0)
+        scores[identity] += 24 * min(3, max(0, matches - 1))
+        if phrase == identity or phrase == _BY_ID[identity]['execution'].get('tool'):
+            scores[identity] += 1000
+        elif phrase in _BY_ID[identity]['name'].casefold():
+            scores[identity] += 15
+    return scores
 
 
 def find_operations(root: str | Path, query: str = "", module: str | None = None, limit: int | None = None) -> dict:
     if limit is not None and (type(limit) is not int or limit < 0):
         raise ValueError('INVALID_LIMIT: limit must be a nonnegative integer')
-    phrase = query.casefold().strip()
-    terms = [(term, _concept_postings(term)) for term in phrase.split()]
-    matches = []
-    for item in _CATALOG:
-        if not module or item['module'] == module:
-            score = _rank(item, terms, phrase)
-            if score is not None:
-                matches.append((score, item))
-    matches.sort(key=lambda pair: pair[0], reverse=True)
+    phrase = ' '.join(normalize('NFKC', query).casefold().split())
+    if phrase:
+        scores = _rank(phrase)
+        matches = [(scores[item['id']], item) for item in _BY_ID.values()
+                   if (not module or item['module'] == module) and scores.get(item['id'], 0) >= 3]
+        matches.sort(key=lambda pair: pair[0], reverse=True)
+    else:
+        matches = [(0, item) for item in _CATALOG if not module or item['module'] == module]
     config, program, private_modules = _environment(root)
     results = []
     for _, item in matches[:limit]:
@@ -343,4 +440,6 @@ def find_operations(root: str | Path, query: str = "", module: str | None = None
               'status_note': 'DISCOVERED describes a task and its native help; it does not claim execution or licence availability.'}
     if limit is not None:
         result['total'] = len(matches)
+    if phrase and not matches:
+        result['note'] = 'Nothing matches. Try other words, or leave query and module out to list every operation.'
     return result

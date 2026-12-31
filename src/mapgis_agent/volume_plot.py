@@ -9,9 +9,8 @@ import numpy as np
 import psutil
 from pydantic import BaseModel,ConfigDict,Field
 
+from .foundation import BridgeError, file_sha, json_text, sha
 from .artifacts import fail_bundle,finish_bundle,reconcile_bundle
-from .core import BridgeError,json_text,sha
-from .raster import file_sha
 from .volume import (VolumeFrame,_name,_source,_unchanged,_start,_checkpoint,
     _save_candidate,_frozen_candidate,_verify_original,_native_route_required,encode_3dm,read_3dm)
 from .volume_native import EXE_SHA,VIEW_COMMANDS,VIEW_PLANES,native_volume_render
@@ -211,7 +210,7 @@ def _seal(bridge,request_id,stage):
 
 def _validate(bridge,request_id,stage):
     from .native_backend import native_file_info
-    from .core import read_native
+    from .snapshot import read_native
     candidate=_frozen_candidate(bridge,request_id,stage);validation=[]
     for layer in candidate['metadata']['layers']:
         file=stage/'files'/layer['name']

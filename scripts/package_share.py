@@ -54,9 +54,8 @@ def public_sources(portable: bool = False) -> dict[str, Path]:
                  'requirements.lock.txt', '.gitignore', '.gitattributes', 'README.en.md', '.github/workflows/ci.yml')}
     selected['README.md'] = ROOT/('docs/SHARE.md' if portable else 'README.GITHUB.md')
     selected['docs/NATIVE.md'] = ROOT/'docs/NATIVE-PORTABLE.md'
-    showcase = ROOT/'docs/assets/v3-showcase.png'
-    if showcase.is_file():
-        selected['docs/assets/v3-showcase.png'] = showcase
+    for picture in (ROOT/'docs/images').glob('*.png'):
+        selected['docs/images/'+picture.name] = picture
     for name in ('SHARE.md', 'THIRD-PARTY.md', 'CAPABILITIES.md', 'SOURCES.md', 'VALIDATION.md', 'AUTOMATION.md',
                  'LOCAL67-CALLING-CONTRACT.md', 'LOCAL67-ROUTES.md', 'PRIVATE-CALLS-PROPOSAL.md',
                  'SDK-CALLS.md', 'MULTIMEDIA.md', 'FULL-COVERAGE.md', 'DATABASES.md', 'VOLUME.md', 'RELEASE-0.7.0.md',
@@ -87,9 +86,9 @@ def public_sources(portable: bool = False) -> dict[str, Path]:
 def _site_files(site: Path, profile: str) -> dict[str, Path]:
     if profile not in {'full', 'core'}:
         raise ValueError('profile must be full or core')
-    excluded = {'_virtualenv.py', '_virtualenv.pth', '_editable_impl_mapgis_local_agent.pth', 'mapgis_agent',
+    excluded = {'_virtualenv.py', '_virtualenv.pth', '_editable_impl_mapgis_mcp.pth', 'mapgis_agent',
                 'pefile.py', 'peutils.py', 'ordlookup'}
-    prefixes = ['mapgis_local_agent-', 'pefile-']
+    prefixes = ['mapgis_mcp-', 'pefile-']
     if profile == 'core':
         stems = {name.replace('-', '_') for name in CORE_EXCLUDES}
         excluded |= stems | {'cv2'} | {f'{name}.libs' for name in stems}

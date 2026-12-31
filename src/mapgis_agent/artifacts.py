@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from pathlib import Path
 
-from .core import Bridge, BridgeError, json_text, sha
+from .foundation import BridgeError, json_text, sha
+from .ledger.sqlite_ledger import SQLiteLedger as Bridge
 from .object_store import ContentAddressedStore, ObjectStoreError, copy_verified, file_sha256 as _file_sha
 
 
@@ -40,7 +42,12 @@ def _check_source(source):
     if source.get('must_be_absent') is True:
         if set(source)!={'file','must_be_absent'}:raise BridgeError('ARTIFACT_SOURCE_GUARD')
         if os.path.lexists(source['file']):raise BridgeError('STALE_SOURCE: previously absent database companion appeared')
-    elif _file_sha(source['file'])!=source['sha256']:raise BridgeError('STALE_SOURCE')
+    else:
+        try:
+            if _file_sha(source['file']) != source['sha256']:
+                raise BridgeError('STALE_SOURCE')
+        except OSError as exc:
+            raise BridgeError('STALE_SOURCE: bound input missing') from exc
 
 
 def _member_parts(name):
@@ -98,31 +105,18 @@ def bundle_status(db, row):
                     'output_exists':output.exists(),'output_matches':matches}
 
 
-def apply_bundle(bridge,db,row):
-    receipt=json.loads(row['receipt']);output=bridge.destination_path(receipt['output']);members=_members(db,row['id'])
-    if output.parent.exists():
-        if not bundle_status(db,row)['output_matches']:raise BridgeError('OUTPUT_CONFLICT: artifact members differ')
-        db.execute("UPDATE commands SET state='APPLIED' WHERE id=?",(row['id'],))
-        return receipt|{'state':'APPLIED','reconciled_existing_output':True}
-    if row['state']=='APPLIED':raise BridgeError('OUTPUT_MISSING: use a new request')
-    for source in receipt['sources']:
-        _check_source(source)
-    if not members or not any(m['name']==output.name for m in members):raise BridgeError('ARTIFACT_MEMBERS_MISSING')
-    output.parent.parent.mkdir(parents=True,exist_ok=True)
-    staging=output.parent.with_name('.'+output.parent.name+'.publishing')
-    staging=bridge.destination_path(staging)
-    staging.mkdir(exist_ok=True)
-    expected={m['name']:m for m in members}
-    directories=_member_directories(m['name'] for m in members)
-    actual,actual_directories=_disk_tree(staging)
-    if not actual_directories<=directories:raise BridgeError('ARTIFACT_PUBLICATION_CONFLICT')
-    for name,path in actual.items():
-        if name not in expected or _file_sha(path)!=expected[name]['digest']:
-            raise BridgeError('ARTIFACT_PUBLICATION_CONFLICT')
+def _existing_bundle(db, row, receipt):
+    if not bundle_status(db, row)['output_matches']:
+        raise BridgeError('OUTPUT_CONFLICT: artifact members differ')
+    if row['state'] != 'APPLIED':
+        db.execute("UPDATE commands SET state='APPLIED' WHERE id=?", (row['id'],))
+    return receipt | {'state': 'APPLIED', 'reconciled_existing_output': True}
+
+
+def _stage_bundle(bridge, db, members, staging):
     store = ContentAddressedStore(bridge.root / 'evidence' / 'objects')
     for member in members:
         target=staging.joinpath(*_member_parts(member['name']))
-        if target.exists():continue
         target.parent.mkdir(parents=True,exist_ok=True)
         try:
             if member['storage'] == 'cas':
@@ -134,10 +128,48 @@ def apply_bundle(bridge,db,row):
             raise BridgeError(str(exc)) from exc
     if not _tree_matches(staging,members):
         raise BridgeError('INCOMPLETE_ARTIFACT_PUBLICATION: inspect the owned staging directory')
-    os.rename(staging,output.parent)
-    if not bundle_status(db,row)['output_matches']:raise BridgeError('ARTIFACT_READBACK_FAILED')
-    db.execute("UPDATE commands SET state='APPLIED' WHERE id=?",(row['id'],))
-    return receipt|{'state':'APPLIED','reconciled_existing_output':False}
+
+
+def apply_bundle(bridge, db, row, *, expected_epoch=None):
+    receipt = json.loads(row['receipt'])
+    output = bridge.destination_path(receipt['output'])
+    members = _members(db, row['id'])
+    if output.parent.exists() or row['state'] == 'APPLIED':
+        current = bridge._publication_fence(db, row, expected_epoch)
+        if not output.parent.exists():
+            raise BridgeError('OUTPUT_MISSING: use a new request')
+        return _existing_bundle(db, current, receipt)
+    for source in receipt['sources']:
+        _check_source(source)
+    if not members or not any(m['name'] == output.name for m in members):
+        raise BridgeError('ARTIFACT_MEMBERS_MISSING')
+    output.parent.parent.mkdir(parents=True, exist_ok=True)
+    # Validate old interrupted branches, but use a private staging directory
+    # for every concurrent attempt. Only the final rename needs the DB fence.
+    partial = bridge.destination_path(output.parent.with_name('.'+output.parent.name+'.publishing'))
+    expected = {m['name']: m for m in members}
+    directories = _member_directories(expected)
+    actual, actual_directories = _disk_tree(partial)
+    if not actual_directories <= directories or any(
+            name not in expected or _file_sha(path) != expected[name]['digest'] for name, path in actual.items()):
+        raise BridgeError('ARTIFACT_PUBLICATION_CONFLICT')
+    with tempfile.TemporaryDirectory(prefix='.bundle-publishing-', dir=output.parent.parent) as folder:
+        staging = Path(folder)
+        _stage_bundle(bridge, db, members, staging)
+        current = bridge._publication_fence(db, row, expected_epoch)
+        if bridge.destination_path(receipt['output']) != output:
+            raise BridgeError('ARTIFACT_PUBLICATION_CONFLICT')
+        if output.parent.exists():
+            return _existing_bundle(db, current, receipt)
+        if current['state'] == 'APPLIED':
+            raise BridgeError('OUTPUT_MISSING: use a new request')
+        for source in receipt['sources']:
+            _check_source(source)
+        os.rename(staging, output.parent)
+        if not bundle_status(db, row)['output_matches']:
+            raise BridgeError('ARTIFACT_READBACK_FAILED')
+        db.execute("UPDATE commands SET state='APPLIED' WHERE id=?", (row['id'],))
+    return receipt | {'state': 'APPLIED', 'reconciled_existing_output': False}
 
 
 def begin_bundle(bridge:Bridge,payload:dict,request_id:str,sources:list[dict],primary_name:str):
@@ -148,22 +180,25 @@ def begin_bundle(bridge:Bridge,payload:dict,request_id:str,sources:list[dict],pr
     stage=bridge.destination_path(bridge.root/'work/artifacts'/sha(request_id.encode())[:24])
     output=bridge.destination_path(bridge.root/'deliverables/artifacts'/request_id/primary_name)
     with bridge.connect() as db:
+        if (old := bridge._existing(db, request_id, fingerprint)) is not None:
+            return stage, old, False
+    if not sources:
+        raise BridgeError('ARTIFACT_SOURCE_REQUIRED')
+    for item in sources:
+        item['file'] = str(Path(item['file']).resolve(strict=item.get('must_be_absent') is not True))
+        _check_source(item)
+    receipt = {'id': request_id, 'kind': 'BUNDLE', 'artifact_type': payload['operation'], 'stage': str(stage),
+               'output': str(output), 'sources': sources, 'source_sha256': sources[0]['sha256'], 'payload': payload}
+    values = (request_id, fingerprint, 'RUNNING', sources[0]['file'],
+              bridge._store_blob(json_text(sources).encode('utf8')), b'', '[]', json_text(receipt))
+    with bridge.connect() as db:
         db.execute('BEGIN IMMEDIATE')
-        old=db.execute('SELECT payload_hash,state,receipt FROM commands WHERE id=?',(request_id,)).fetchone()
-        if old:
-            if old['payload_hash']!=fingerprint:raise BridgeError('REQUEST_ID_CONFLICT')
-            return stage,bridge._receipt(old),False
-        for item in sources:
-            path=Path(item['file']).resolve(strict=item.get('must_be_absent') is not True)
-            item['file']=str(path)
-            _check_source(item)
-        if not sources:raise BridgeError('ARTIFACT_SOURCE_REQUIRED')
-        if stage.exists():raise BridgeError('ARTIFACT_STAGE_CONFLICT')
+        if (old := bridge._existing(db, request_id, fingerprint)) is not None:
+            return stage, old, False
+        if stage.exists():
+            raise BridgeError('ARTIFACT_STAGE_CONFLICT')
         stage.mkdir(parents=True)
-        receipt={'id':request_id,'kind':'BUNDLE','artifact_type':payload['operation'],'stage':str(stage),
-            'output':str(output),'sources':sources,'source_sha256':sources[0]['sha256'],'payload':payload}
-        db.execute('INSERT INTO commands VALUES (?,?,?,?,?,?,?,?)',(request_id,fingerprint,'RUNNING',sources[0]['file'],
-            json_text(sources).encode('utf8'),b'','[]',json_text(receipt)))
+        db.execute('INSERT INTO commands VALUES (?,?,?,?,?,?,?,?)', values)
     return stage,receipt,True
 
 
@@ -189,7 +224,6 @@ def finish_bundle(bridge:Bridge,request_id:str,files:Path,metadata:dict)->dict:
 def reconcile_bundle(bridge:Bridge,request_id:str)->dict:
     bridge.request_id(request_id)
     with bridge.connect() as db:
-        db.execute('BEGIN IMMEDIATE')
         row=db.execute('SELECT id,state,receipt FROM commands WHERE id=?',(request_id,)).fetchone()
         if row is None:raise BridgeError('Unknown request_id')
         receipt=bridge._receipt(row)
@@ -216,19 +250,29 @@ def reconcile_bundle(bridge:Bridge,request_id:str)->dict:
         digests={member['name']:member['sha256'] for member in members}
         receipt.update(record['metadata'],candidate_sha256=digests[primary],members=members,replayed=False)
         receipt.pop('failure',None);receipt.pop('state',None)
+        store = ContentAddressedStore(bridge.root / 'evidence' / 'objects')
+        references = []
+        for member in members:
+            name = member['name']
+            obj = store.put(actual[name], expected_digest=member['sha256'])
+            references.append((request_id, name, obj.digest, obj.size, 'cas'))
+        encoded = bridge._store_blob(json_text(members).encode('utf8'))
+        receipt_json = json_text(receipt)
+        db.execute('BEGIN IMMEDIATE')
+        current = db.execute('SELECT id,state,receipt FROM commands WHERE id=?', (request_id,)).fetchone()
+        if current['state'] not in ('RUNNING', 'FAILED'):
+            return bundle_status(db, current)
+        if current['receipt'] != row['receipt']:
+            raise BridgeError('ARTIFACT_CANDIDATE_CHANGED')
+        for source in receipt['sources']:
+            _check_source(source)
         db.execute('''CREATE TABLE IF NOT EXISTS artifact_member_refs (
             request_id TEXT NOT NULL, name TEXT NOT NULL, digest TEXT NOT NULL,
             size INTEGER NOT NULL, storage TEXT NOT NULL, PRIMARY KEY(request_id, name))''')
-        store = ContentAddressedStore(bridge.root / 'evidence' / 'objects')
-        for member in members:
-            name = member['name']
-            try:
-                obj = store.put(actual[name], expected_digest=member['sha256'])
-            except ObjectStoreError as exc:
-                raise BridgeError(str(exc)) from exc
-            db.execute('INSERT INTO artifact_member_refs(request_id,name,digest,size,storage) VALUES (?,?,?,?,?)',
-                       (request_id, name, obj.digest, obj.size, 'cas'))
-        db.execute("UPDATE commands SET state='PREPARED',after_blob=?,receipt=? WHERE id=?",(json_text(members).encode('utf8'),json_text(receipt),request_id))
+        db.executemany('INSERT INTO artifact_member_refs(request_id,name,digest,size,storage) VALUES (?,?,?,?,?)',
+                       references)
+        db.execute("UPDATE commands SET state='PREPARED',after_blob=?,receipt=? WHERE id=?",
+                   (encoded, receipt_json, request_id))
     return receipt|{'state':'PREPARED'}
 
 

@@ -11,7 +11,7 @@ import rasterio
 from scipy import ndimage
 
 from .artifacts import begin_bundle, fail_bundle, finish_bundle
-from .core import BridgeError, json_text
+from .foundation import BridgeError, strict_json_text as json_text
 from .native_raster import _native_mask_profile, _raster_sources, _snapshot_raster, raster_info
 from .raster_processing import RasterReference
 

@@ -7,15 +7,16 @@ import numpy as np
 import psutil
 import rasterio
 from pydantic import BaseModel,ConfigDict,Field,StrictInt,model_validator
+from .foundation import BridgeError, file_sha, json_text, sha
 from .artifacts import begin_bundle,finish_bundle,fail_bundle,reconcile_bundle,_member_parts
-from .core import Bridge,BridgeError,json_text,sha
-from .grid_analysis import _linear_scale
+from .ledger.requests import RequestLedger as Bridge
+from .terrain_runtime.terrain_metrics import _linear_scale
 from .grid_vectors import _grid_sources
 from .native_backend import backend_configuration,_run_child,completed_native_child
 from .native_paths import NativePathAlias
-from .native_raster import _raster_sources,_snapshot_raster,_native_image
-from .raster import file_sha
-from .raster_tiles import read_native_tiles
+from .native_raster import _native_image
+from .raster_runtime.raster_io import _raster_sources, _snapshot_raster
+from .terrain_runtime.scene_io import bind_overlay, bind_texture, scene_members, read_scene_frame
 from .visibility import _checkpoint,_producer_alive
 from .scene_texture import TextureInput,prepare_texture,texture_info
 from .scene_lines import LineOverlayInput,prepare_lines,line_overlay_info
@@ -218,9 +219,7 @@ def _encode_frame(root,stage,frame):
     host,_=_native_image(executable,bas,attempt/'native','from_raw',frame,attempt/'scene.msi')
     return attempt/'scene.msi',host,False
 
-def prepare_native_scene(bridge:Bridge,operation,file,expected_sha256,parameters,template,request_id,expected_members=None,texture=None,remove_texture=False,line_overlay=None,remove_line_overlay=False,flight=None,annotations=None,remove_annotations=False,region_overlay=None,remove_region_overlay=False):
-    if operation not in {'create','render','flight'}:raise BridgeError('SCENE_OPERATION')
-    if isinstance(parameters,SceneParameters):parameters=parameters.model_dump(exclude_unset=True)
+def _scene_inputs(operation, template, texture, remove_texture, line_overlay, remove_line_overlay, annotations, remove_annotations, region_overlay, remove_region_overlay, flight):
     image=TextureInput.model_validate(texture) if texture is not None else None
     lines=LineOverlayInput.model_validate(line_overlay) if line_overlay is not None else None
     notes=AnnotationOverlayInput.model_validate(annotations) if annotations is not None else None
@@ -233,6 +232,10 @@ def prepare_native_scene(bridge:Bridge,operation,file,expected_sha256,parameters
     if (regions and remove_region_overlay) or (remove_region_overlay and operation=='create'):raise BridgeError('SCENE_REGION_OPTIONS')
     if set(template)!={'name','crs'} or not isinstance(template['name'],str) or not template['name'].endswith('.scene.json'):
         raise BridgeError('SCENE_TEMPLATE:name.scene.json and explicit source crs required')
+    return image, lines, notes, regions, flying
+
+
+def _scene_surface_source(file, operation, parameters, template, expected_sha256, expected_members, flying):
     source=Path(file).resolve(strict=True);document=None
     if operation=='create':
         options=SceneParameters.model_validate(parameters)
@@ -255,132 +258,54 @@ def prepare_native_scene(bridge:Bridge,operation,file,expected_sha256,parameters
         options=SceneParameters.model_validate(saved|({'mode':'walk'} if flying else {})|parameters)
         if json_text(document['frame'])!=json_text(template['crs']):raise BridgeError('SCENE_FRAME_CHANGED')
         if expected_members is not None and expected_members!=document['members']:raise BridgeError('SCENE_MEMBERS')
-    surface_sources=list(sources);image_sources=[]
-    if image:
-        image=image.model_copy(update={'file':str(Path(image.file).resolve(strict=True))})
-        image_sources=_raster_sources(Path(image.file),image.expected_sha256,image.expected_members)
-        known={v['file']:v['sha256'] for v in sources}
-        for item in image_sources:
-            if item['file'] in known:
-                if item['sha256']!=known[item['file']]:raise BridgeError('STALE_SOURCE')
-            else:sources.append(item);known[item['file']]=item['sha256']
-    if lines:
-        lines=lines.model_copy(update={'file':str(Path(lines.file).resolve(strict=True))})
-        if file_sha(Path(lines.file))!=lines.expected_sha256:raise BridgeError('STALE_SOURCE')
-        known={v['file']:v['sha256'] for v in sources}
-        if lines.file in known and known[lines.file]!=lines.expected_sha256:raise BridgeError('STALE_SOURCE')
-        if lines.file not in known:sources.append({'file':lines.file,'sha256':lines.expected_sha256})
-    if notes:
-        notes=notes.model_copy(update={'file':str(Path(notes.file).resolve(strict=True))})
-        if file_sha(Path(notes.file))!=notes.expected_sha256:raise BridgeError('STALE_SOURCE')
-        known={v['file']:v['sha256'] for v in sources}
-        if notes.file in known and known[notes.file]!=notes.expected_sha256:raise BridgeError('STALE_SOURCE')
-        if notes.file not in known:sources.append({'file':notes.file,'sha256':notes.expected_sha256})
-    if regions:
-        regions=regions.model_copy(update={'file':str(Path(regions.file).resolve(strict=True))})
-        if file_sha(Path(regions.file))!=regions.expected_sha256:raise BridgeError('STALE_SOURCE')
-        known={v['file']:v['sha256'] for v in sources}
-        if regions.file in known and known[regions.file]!=regions.expected_sha256:raise BridgeError('STALE_SOURCE')
-        if regions.file not in known:sources.append({'file':regions.file,'sha256':regions.expected_sha256})
-    executable,program,runtime=_runtime(bridge.root)
-    payload={'operation':'native.scene.'+operation,'file':str(source),'expected_sha256':expected_sha256,
-        'parameters':options.model_dump(exclude_unset=True),'template':template,'expected_members':expected_members,'scene_protocol':9,
-        'texture':image.model_dump() if image else None,'remove_texture':remove_texture,
-        'line_overlay':lines.model_dump() if lines else None,'remove_line_overlay':remove_line_overlay,'flight':flying.model_dump() if flying else None,
-        'annotations':notes.model_dump() if notes else None,'remove_annotations':remove_annotations,
-        'region_overlay':regions.model_dump() if regions else None,'remove_region_overlay':remove_region_overlay}
-    stage,receipt,new=begin_bundle(bridge,payload,request_id,sources,template['name'])
-    if not new:return receipt
-    try:
-        owner=psutil.Process();_checkpoint(stage/'producer.json',{'pid':os.getpid(),'start':owner.create_time(),'executable':owner.exe()})
-        native=stage/'native';native.mkdir()
-        inherited=bool(document and document.get('texture') and image is None and not remove_texture)
-        inherited_lines=bool(document and document.get('line_overlay') and lines is None and not remove_line_overlay)
-        inherited_notes=bool(document and document.get('annotations') and notes is None and not remove_annotations)
-        inherited_regions=bool(document and document.get('region_overlay') and regions is None and not remove_region_overlay)
-        texture_plan=None
-        line_plan=None
-        note_plan=None
-        region_plan=None
-        if operation=='create':
-            snapshot=_snapshot_raster(source,surface_sources,stage/'input');values,grid=_surface(snapshot,options,template['crs'])
-            profile={'driver':'GTiff','width':grid['columns'],'height':grid['rows'],'count':1,'dtype':'float32',
-                'transform':rasterio.Affine(*grid['transform']),'compress':'deflate'}
-            if grid['crs_wkt']:profile['crs']=grid['crs_wkt']
-            with rasterio.open(stage/'elevation.tif','w',**profile) as ds:ds.write(np.flipud(values),1)
-        else:
-            shutil.copy2(source.parent/'elevation.tif',stage/'elevation.tif')
-            values,grid=_surface(stage/'elevation.tif',SceneParameters(vertical_unit='metre'),template['crs'])
-            for name in document['native_members']:
-                if not inherited and name.startswith('texture'):continue
-                if name=='overlay.wl' and not inherited_lines:continue
-                if name=='notes.wt' and not inherited_notes:continue
-                if name in {'regions.wp','regions.mesh'} and not inherited_regions:continue
-                origin=_source_member(source.parent,name);target=native.joinpath(*_member_parts(name));target.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(origin,target)
-        if min(grid['rows'],grid['columns'])*float(np.float32(options.quality))<2:
-            raise BridgeError('SCENE_DRAW_RESOLUTION: sampling collapses the surface; use quality=1 or a ratio retaining at least two rows and columns')
-        if lines:line_plan=prepare_lines(stage,lines,template['crs'],grid)
-        elif inherited_lines:
-            line_plan=line_overlay_info(native,document['native_members'],template['crs'],grid,document['line_overlay'].get('source_crs'))
-            if line_plan!=document['line_overlay']:raise BridgeError('SCENE_LINE_BINDING')
-        if notes:note_plan=prepare_annotations(stage,notes,template['crs'],grid)
-        elif inherited_notes:
-            note_plan=annotation_info(native,document['native_members'],template['crs'],grid,document['annotations'])
-            if note_plan!=document['annotations']:raise BridgeError('SCENE_ANNOTATION_BINDING')
-        if regions:region_plan=prepare_regions(stage,regions,template['crs'],grid)
-        elif inherited_regions:
-            region_plan=region_info(native,document['native_members'],template['crs'],grid,document['region_overlay'])
-            if region_plan!=document['region_overlay']:raise BridgeError('SCENE_REGION_BINDING')
-        if image:texture_plan=prepare_texture(bridge.root,stage,image,image_sources,template['crs'],grid)
-        elif inherited:
-            shutil.copy2(source.parent/'texture.tif',stage/'texture.tif');texture_plan=document['texture']|{'import_reused':True}
-            texture_info(native,document['native_members'],grid)
-        (native/'input.bin').write_bytes(_transport(values,grid));(native/'settings.txt').write_text(_settings(options),encoding='ascii')
-        input_names=['elevation.tif','native/input.bin','native/settings.txt']
-        if options.native_camera:
-            (native/'camera.txt').write_text(camera_settings(options.native_camera),encoding='ascii')
-            input_names.append('native/camera.txt')
-        if flying:
-            (native/'flight.txt').write_text(flight_settings(flying,grid,options.width,options.height),encoding='ascii')
-            input_names.append('native/flight.txt')
-        if line_plan:input_names.append('native/overlay.wl')
-        if note_plan:
-            (native/'annotations.txt').write_text(annotation_settings(note_plan),encoding='ascii')
-            input_names.extend(['native/notes.wt','native/annotations.txt'])
-        if region_plan:
-            (native/'regions.txt').write_text(region_settings(region_plan),encoding='ascii')
-            input_names.extend(['native/regions.wp','native/regions.mesh','native/regions.txt'])
-        if texture_plan:
-            input_names.append('texture.tif')
-            if (native/'texture.msi').is_file():input_names.append('native/texture.msi')
-        _checkpoint(stage/'scene-context.json',{'payload_sha256':sha(json_text(payload).encode('utf8')),'grid':grid,'runtime':runtime,
-            'texture':texture_plan,'line_overlay':line_plan,'annotations':note_plan,'region_overlay':region_plan,'inputs':{name:file_sha(stage/name) for name in input_names}})
-        _invoke(bridge.root,native,operation,'native-scene.json')
-        return _finish_scene(bridge,request_id)
-    except Exception as error:fail_bundle(bridge,request_id,error);raise
+    return source, document, options, sources
 
-def _finish_scene(bridge,request_id):
-    receipt=bridge.status(request_id);stage=bridge.destination_path(receipt['stage']);native=stage/'native'
-    context=json.loads((stage/'scene-context.json').read_text(encoding='utf8'))
-    if context['payload_sha256']!=sha(json_text(receipt['payload']).encode('utf8')):raise BridgeError('SCENE_CONTEXT_CHANGED')
-    _,_,runtime=_runtime(bridge.root)
-    if runtime!=context['runtime']:raise BridgeError('SCENE_RUNTIME_CHANGED')
-    for name,wanted in context['inputs'].items():
-        if file_sha(stage/name)!=wanted:raise BridgeError('SCENE_INPUT_CHANGED')
-    for source in receipt['sources']:
-        if file_sha(Path(source['file']))!=source['sha256']:raise BridgeError('STALE_SOURCE')
-    complete=completed_native_child(native,'native-scene.json')
-    if complete is None:return receipt|{'native_child':'RUNNING','replayed':False}
-    host,events=complete;members={}
-    for value in events:
-        if value.get('event')!='scene_file':continue
-        name=value['name'];path=_source_member(native,name)
-        if name in members or file_sha(path)!=value['sha256']:raise BridgeError('SCENE_CANDIDATE_CHANGED')
-        members[name]=value['sha256']
-    if not {'scene.tiles','terrain.dem'}<=set(members):raise BridgeError('SCENE_NATIVE_INCOMPLETE')
-    flying=FlightParameters.model_validate(receipt['payload']['flight']) if receipt['payload'].get('flight') else None
-    if bool('flight.avi' in members)!=bool(flying):raise BridgeError('SCENE_FLIGHT_EXECUTION')
-    dem_members={name:wanted for name,wanted in members.items() if name not in {'scene.tiles','flight.avi'}};_dem_dependencies(native,dem_members)
+
+def _stage_surface(stage, source, surface_sources, options, template, document, inherited, inherited_lines, inherited_notes, inherited_regions):
+    native = stage / 'native'
+    if document is None:
+        snapshot=_snapshot_raster(source,surface_sources,stage/'input');values,grid=_surface(snapshot,options,template['crs'])
+        profile={'driver':'GTiff','width':grid['columns'],'height':grid['rows'],'count':1,'dtype':'float32',
+            'transform':rasterio.Affine(*grid['transform']),'compress':'deflate'}
+        if grid['crs_wkt']:profile['crs']=grid['crs_wkt']
+        with rasterio.open(stage/'elevation.tif','w',**profile) as ds:ds.write(np.flipud(values),1)
+    else:
+        shutil.copy2(source.parent/'elevation.tif',stage/'elevation.tif')
+        values,grid=_surface(stage/'elevation.tif',SceneParameters(vertical_unit='metre'),template['crs'])
+        for name in document['native_members']:
+            if not inherited and name.startswith('texture'):continue
+            if name=='overlay.wl' and not inherited_lines:continue
+            if name=='notes.wt' and not inherited_notes:continue
+            if name in {'regions.wp','regions.mesh'} and not inherited_regions:continue
+            origin=_source_member(source.parent,name);target=native.joinpath(*_member_parts(name));target.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(origin,target)
+    if min(grid['rows'],grid['columns'])*float(np.float32(options.quality))<2:
+        raise BridgeError('SCENE_DRAW_RESOLUTION: sampling collapses the surface; use quality=1 or a ratio retaining at least two rows and columns')
+    return values, grid
+
+
+def _write_scene_inputs(native, values, grid, options, flying, line_plan, note_plan, region_plan, texture_plan):
+    (native/'input.bin').write_bytes(_transport(values,grid));(native/'settings.txt').write_text(_settings(options),encoding='ascii')
+    input_names=['elevation.tif','native/input.bin','native/settings.txt']
+    if options.native_camera:
+        (native/'camera.txt').write_text(camera_settings(options.native_camera),encoding='ascii')
+        input_names.append('native/camera.txt')
+    if flying:
+        (native/'flight.txt').write_text(flight_settings(flying,grid,options.width,options.height),encoding='ascii')
+        input_names.append('native/flight.txt')
+    if line_plan:input_names.append('native/overlay.wl')
+    if note_plan:
+        (native/'annotations.txt').write_text(annotation_settings(note_plan),encoding='ascii')
+        input_names.extend(['native/notes.wt','native/annotations.txt'])
+    if region_plan:
+        (native/'regions.txt').write_text(region_settings(region_plan),encoding='ascii')
+        input_names.extend(['native/regions.wp','native/regions.mesh','native/regions.txt'])
+    if texture_plan:
+        input_names.append('texture.tif')
+        if (native/'texture.msi').is_file():input_names.append('native/texture.msi')
+    return input_names
+
+
+def _verify_scene_layers(native, dem_members, context, receipt, events):
     texture_profile=texture_info(native,dem_members,context['grid'])
     line_plan=context.get('line_overlay')
     line_profile=line_overlay_info(native,dem_members,receipt['payload']['template']['crs'],context['grid'],line_plan.get('source_crs') if line_plan else None)
@@ -408,6 +333,10 @@ def _finish_scene(bridge,request_id):
         if ((bound['width'],bound['height'],bound['tiles'])!=(texture_profile['tile_width'],texture_profile['tile_height'],texture_profile['tiles'])
                 or not 1<=bound['cache_capacity']<=texture_profile['tiles'] or bound['cache_bytes']!=bound['cache_capacity']*(texture_profile['tile_bytes']+4)
                 or bound['cache_bytes']>8*1024*1024):raise BridgeError('SCENE_TEXTURE_READBACK')
+    return texture_profile, line_profile, note_profile, native_notes, region_profile, native_regions
+
+
+def _verify_dem(events, context, receipt):
     render=next(v for v in events if v.get('event')=='scene_rendered');grid=context['grid'];options=SceneParameters.model_validate(receipt['payload']['parameters'])
     readbacks=[v for v in events if v.get('event')=='scene_dem_readback']
     if (len(readbacks)!=1 or (readbacks[0]['rows'],readbacks[0]['columns'],readbacks[0]['cells'])!=(grid['rows'],grid['columns'],grid['rows']*grid['columns'])
@@ -417,9 +346,10 @@ def _finish_scene(bridge,request_id):
     if (render['width'],render['height'],render['mode'])!=(options.width,options.height,int(options.mode=='walk')) or render['window_visible'] is not False:
         raise BridgeError('SCENE_RENDER_READBACK')
     if not math.isclose(render['sampling_ratio'],options.quality,rel_tol=1e-6):raise BridgeError('SCENE_SAMPLING_READBACK')
-    encoded=_encode_frame(bridge.root,stage,native/'scene.tiles')
-    if encoded is None:return receipt|{'native_child':'ENCODING','replayed':False}
-    encoded_file,encoder_host,encoding_reused=encoded
+    return render, grid, options, readbacks
+
+
+def _collect_scene(bridge, stage, native, dem_members, encoded_file, flying, texture_profile):
     files=stage/'files'
     if files.exists():
         prior=bridge.destination_path(stage/('incomplete-files-'+uuid.uuid4().hex[:10]))
@@ -432,6 +362,10 @@ def _finish_scene(bridge,request_id):
     if flying:shutil.copy2(native/'flight.avi',files/'flight.avi')
     shutil.copy2(stage/'elevation.tif',files/'elevation.tif')
     if texture_profile:shutil.copy2(stage/'texture.tif',files/'texture.tif')
+    return files
+
+
+def _reopen_scene(bridge, stage, native, dem_members, files, flying, note_profile, region_profile, host, members):
     reopen=stage/('reopen-'+uuid.uuid4().hex[:10]);reopen.mkdir()
     for name in dem_members:
         target=reopen.joinpath(*_member_parts(name));target.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(files.joinpath(*_member_parts(name)),target)
@@ -443,6 +377,10 @@ def _finish_scene(bridge,request_id):
     readback_members={v['name']:v['sha256'] for v in readback if v.get('event')=='scene_file'}
     if fresh['pid']==host['pid'] or readback_members!=(dem_members|({'flight.avi':members['flight.avi']} if flying else {})):
         raise BridgeError('SCENE_FRESH_DEM_READBACK')
+    return fresh, readback
+
+
+def _verify_view(events, readback, flying, options, render, line_profile):
     flight_profile=validate_flight(events,readback,flying,options.width,options.height) if flying else None
     final_camera=None
     if flying:
@@ -458,17 +396,89 @@ def _finish_scene(bridge,request_id):
     fresh_lines=[v for v in readback if v.get('event')=='scene_lines_readback']
     if line_profile and (len(fresh_lines)!=1 or (fresh_lines[0].get('active'),fresh_lines[0].get('record_upper_bound'))!=(line_profile['feature_count'],line_profile['record_upper_bound'])):
         raise BridgeError('SCENE_FRESH_LINE_READBACK')
-    executable,bas=backend_configuration(bridge.root);image_read=stage/('image-read-'+uuid.uuid4().hex[:10]);image_read.mkdir()
-    raw=image_read/'scene.tiles';image_host,image_events=_native_image(executable,bas,image_read/'native','to_raw',files/'scene.msi',raw)
-    read_native_tiles(raw,files/'scene.tif',{'transform':[1.,0.,0.,0.,1.,0.],'color_interpretation':['red','green','blue']})
-    read_native_tiles(native/'scene.tiles',image_read/'original-frame.tif',{'transform':[1.,0.,0.,0.,1.,0.],'color_interpretation':['red','green','blue']})
-    with rasterio.open(files/'scene.tif') as ds:
-        if (ds.width,ds.height,ds.count,ds.dtypes)!=(options.width,options.height,3,('uint8',)*3) or ds.crs or not np.all(ds.read_masks()==255):
-            raise BridgeError('SCENE_PIXEL_PROFILE')
-        pixels=ds.read();colors=int(np.unique(pixels.reshape(3,-1).T,axis=0).shape[0])
-    with rasterio.open(image_read/'original-frame.tif') as source:
-        if not np.array_equal(source.read(),pixels):raise BridgeError('SCENE_NATIVE_ENCODER_PIXEL_MISMATCH')
-    with rasterio.open(files/'scene.png','w',driver='PNG',width=options.width,height=options.height,count=3,dtype='uint8') as png:png.write(pixels)
+    return flight_profile, final_camera
+
+
+def prepare_native_scene(bridge:Bridge,operation,file,expected_sha256,parameters,template,request_id,expected_members=None,texture=None,remove_texture=False,line_overlay=None,remove_line_overlay=False,flight=None,annotations=None,remove_annotations=False,region_overlay=None,remove_region_overlay=False):
+    if operation not in {'create','render','flight'}:raise BridgeError('SCENE_OPERATION')
+    if isinstance(parameters,SceneParameters):parameters=parameters.model_dump(exclude_unset=True)
+    image, lines, notes, regions, flying = _scene_inputs(operation, template, texture, remove_texture, line_overlay, remove_line_overlay, annotations, remove_annotations, region_overlay, remove_region_overlay, flight)
+    source, document, options, sources = _scene_surface_source(file, operation, parameters, template, expected_sha256, expected_members, flying)
+    surface_sources = list(sources)
+    image, image_sources = bind_texture(sources, image)
+    lines, notes, regions = (bind_overlay(sources, layer) for layer in (lines, notes, regions))
+    _, _, runtime = _runtime(bridge.root)
+    payload={'operation':'native.scene.'+operation,'file':str(source),'expected_sha256':expected_sha256,
+        'parameters':options.model_dump(exclude_unset=True),'template':template,'expected_members':expected_members,'scene_protocol':9,
+        'texture':image.model_dump() if image else None,'remove_texture':remove_texture,
+        'line_overlay':lines.model_dump() if lines else None,'remove_line_overlay':remove_line_overlay,'flight':flying.model_dump() if flying else None,
+        'annotations':notes.model_dump() if notes else None,'remove_annotations':remove_annotations,
+        'region_overlay':regions.model_dump() if regions else None,'remove_region_overlay':remove_region_overlay}
+    stage,receipt,new=begin_bundle(bridge,payload,request_id,sources,template['name'])
+    if not new:return receipt
+    try:
+        owner=psutil.Process();_checkpoint(stage/'producer.json',{'pid':os.getpid(),'start':owner.create_time(),'executable':owner.exe()})
+        native=stage/'native';native.mkdir()
+        inherited=bool(document and document.get('texture') and image is None and not remove_texture)
+        inherited_lines=bool(document and document.get('line_overlay') and lines is None and not remove_line_overlay)
+        inherited_notes=bool(document and document.get('annotations') and notes is None and not remove_annotations)
+        inherited_regions=bool(document and document.get('region_overlay') and regions is None and not remove_region_overlay)
+        texture_plan=None
+        line_plan=None
+        note_plan=None
+        region_plan=None
+        values, grid = _stage_surface(stage, source, surface_sources, options, template, document, inherited, inherited_lines, inherited_notes, inherited_regions)
+        if lines:line_plan=prepare_lines(stage,lines,template['crs'],grid)
+        elif inherited_lines:
+            line_plan=line_overlay_info(native,document['native_members'],template['crs'],grid,document['line_overlay'].get('source_crs'))
+            if line_plan!=document['line_overlay']:raise BridgeError('SCENE_LINE_BINDING')
+        if notes:note_plan=prepare_annotations(stage,notes,template['crs'],grid)
+        elif inherited_notes:
+            note_plan=annotation_info(native,document['native_members'],template['crs'],grid,document['annotations'])
+            if note_plan!=document['annotations']:raise BridgeError('SCENE_ANNOTATION_BINDING')
+        if regions:region_plan=prepare_regions(stage,regions,template['crs'],grid)
+        elif inherited_regions:
+            region_plan=region_info(native,document['native_members'],template['crs'],grid,document['region_overlay'])
+            if region_plan!=document['region_overlay']:raise BridgeError('SCENE_REGION_BINDING')
+        if image:texture_plan=prepare_texture(bridge.root,stage,image,image_sources,template['crs'],grid)
+        elif inherited:
+            shutil.copy2(source.parent/'texture.tif',stage/'texture.tif');texture_plan=document['texture']|{'import_reused':True}
+            texture_info(native,document['native_members'],grid)
+        input_names = _write_scene_inputs(native, values, grid, options, flying, line_plan, note_plan, region_plan, texture_plan)
+        _checkpoint(stage/'scene-context.json',{'payload_sha256':sha(json_text(payload).encode('utf8')),'grid':grid,'runtime':runtime,
+            'texture':texture_plan,'line_overlay':line_plan,'annotations':note_plan,'region_overlay':region_plan,'inputs':{name:file_sha(stage/name) for name in input_names}})
+        _invoke(bridge.root,native,operation,'native-scene.json')
+        return _finish_scene(bridge,request_id)
+    except Exception as error:fail_bundle(bridge,request_id,error);raise
+
+def _finish_scene(bridge,request_id):
+    receipt=bridge.status(request_id);stage=bridge.destination_path(receipt['stage']);native=stage/'native'
+    context=json.loads((stage/'scene-context.json').read_text(encoding='utf8'))
+    if context['payload_sha256']!=sha(json_text(receipt['payload']).encode('utf8')):raise BridgeError('SCENE_CONTEXT_CHANGED')
+    _,_,runtime=_runtime(bridge.root)
+    if runtime!=context['runtime']:raise BridgeError('SCENE_RUNTIME_CHANGED')
+    for name,wanted in context['inputs'].items():
+        if file_sha(stage/name)!=wanted:raise BridgeError('SCENE_INPUT_CHANGED')
+    for source in receipt['sources']:
+        if file_sha(Path(source['file']))!=source['sha256']:raise BridgeError('STALE_SOURCE')
+    complete=completed_native_child(native,'native-scene.json')
+    if complete is None:return receipt|{'native_child':'RUNNING','replayed':False}
+    host, events = complete
+    members = scene_members(native, events, _source_member, 'SCENE')
+    if not {'scene.tiles','terrain.dem'}<=set(members):raise BridgeError('SCENE_NATIVE_INCOMPLETE')
+    flying=FlightParameters.model_validate(receipt['payload']['flight']) if receipt['payload'].get('flight') else None
+    if bool('flight.avi' in members)!=bool(flying):raise BridgeError('SCENE_FLIGHT_EXECUTION')
+    dem_members={name:wanted for name,wanted in members.items() if name not in {'scene.tiles','flight.avi'}};_dem_dependencies(native,dem_members)
+    texture_profile, line_profile, note_profile, native_notes, region_profile, native_regions = _verify_scene_layers(native, dem_members, context, receipt, events)
+    render, grid, options, readbacks = _verify_dem(events, context, receipt)
+    encoded=_encode_frame(bridge.root,stage,native/'scene.tiles')
+    if encoded is None:return receipt|{'native_child':'ENCODING','replayed':False}
+    encoded_file,encoder_host,encoding_reused=encoded
+    files = _collect_scene(bridge, stage, native, dem_members, encoded_file, flying, texture_profile)
+    fresh, readback = _reopen_scene(bridge, stage, native, dem_members, files, flying, note_profile, region_profile, host, members)
+    flight_profile, final_camera = _verify_view(events, readback, flying, options, render, line_profile)
+    image_host, pixels = read_scene_frame(bridge.root, stage, files, options, _native_image, 'SCENE')
+    colors = int(np.unique(pixels.reshape(3, -1).T, axis=0).shape[0])
     if any(file_sha(_source_member(native,name))!=wanted for name,wanted in members.items()):raise BridgeError('SCENE_NATIVE_CHANGED_DURING_READBACK')
     bound={path.relative_to(files).as_posix():file_sha(path) for path in files.rglob('*') if path.is_file()}
     metadata={'backend':'MapGIS6.7 DemArea + NewTin3DFly original terrain renderer','native_execution':host,

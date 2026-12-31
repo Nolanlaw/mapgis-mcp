@@ -11,7 +11,7 @@ import sys
 import psutil
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from mapgis_agent.core import BridgeError, native_ids, read_native, scalar, sha
+from mapgis_agent.core import Bridge, BridgeError, native_ids, read_native, scalar, sha
 from mapgis_agent.native_state import NativeStateError, live_state
 
 

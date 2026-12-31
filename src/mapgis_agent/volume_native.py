@@ -15,22 +15,15 @@ import sys
 import time
 import uuid
 from contextlib import ExitStack
+from dataclasses import dataclass
 from types import SimpleNamespace
 
 if __package__ in (None,''):
     sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 
-if __name__=='__main__':
-    # A header-reading child does not need the GIS/NumPy/GDAL import graph.
-    # Validation ran in the parent and the copied bytes are bound by SHA256.
-    import hashlib
-    class BridgeError(RuntimeError):pass
-    def json_text(value):return json.dumps(value,ensure_ascii=False,sort_keys=True,allow_nan=False)
-    def file_sha(path):
-        with Path(path).open('rb') as stream:return hashlib.file_digest(stream,'sha256').hexdigest()
-else:
-    from mapgis_agent.core import BridgeError,json_text
-    from mapgis_agent.raster import file_sha
+# Keep the header-reading child independent of the GIS/GDAL runtime.
+from mapgis_agent.foundation import BridgeError, file_sha, json_text
+from mapgis_agent.volume_codec.checkpoint import save_checkpoint as _save
 
 EXE_SHA='ec91e2b3d8fc0b48c2ff008f150dfc07344d672a0df9447ad500296f2bf60e61'
 VIEW_COMMANDS={'full':32966,'stereo_x':32968,'stereo_y':16602,'stereo_z':16603,
@@ -78,13 +71,6 @@ def native_route_enabled(root):
     path=Path(root)/'config.local.json'
     config=json.loads(path.read_text(encoding='utf8')) if path.exists() else {}
     return sys.platform=='win32' and config.get('native_volume_private_ui') is True and config.get('native_backend_legacy_dep_compatibility') is True
-
-
-def _save(path,record):
-    temporary=path.with_suffix(path.suffix+'.tmp')
-    with temporary.open('w',encoding='utf8') as stream:
-        stream.write(json_text(record));stream.flush();os.fsync(stream.fileno())
-    os.replace(temporary,path)
 
 
 def native_volume_readback(root,file,folder):
@@ -165,63 +151,68 @@ def _reader_job(root,file,folder,exe,desktop_name,alias_path,action='inspect',se
         job.Close()  # Only this helper and its newly created descendants.
 
 
-def _child(root,source,digest,folder,job_name,desktop_name,alias_path,action='inspect'):
+def _bind_reader_job(kernel, job_name, folder, action, deadline):
+    """Verify membership in the launcher's job before accepting its ready record."""
     import ctypes as ct
     from ctypes import wintypes as wt
-    import win32con
-    import win32event
-    import win32gui
     import win32job
-    import win32process
     import win32api
-    import psutil
 
-    if action not in {'inspect','render'} or (action=='render' and source.suffix.lower()!='.3dm'):
-        raise BridgeError('VOLUME_NATIVE_ACTION')
-    deadline=time.monotonic()+(75 if action=='render' else 45)
-    kernel=ct.WinDLL('kernel32',use_last_error=True)
-    kernel.IsProcessInJob.argtypes=[wt.HANDLE,wt.HANDLE,ct.POINTER(wt.BOOL)]
-    kernel.IsProcessInJob.restype=wt.BOOL
-    if not job_name.startswith('MapGISVolume_'):raise BridgeError('VOLUME_NATIVE_JOB_NAME')
-    job=win32job.OpenJobObject(win32job.JOB_OBJECT_QUERY|win32job.JOB_OBJECT_ASSIGN_PROCESS,False,job_name)
+    kernel.IsProcessInJob.argtypes = [wt.HANDLE, wt.HANDLE, ct.POINTER(wt.BOOL)]
+    kernel.IsProcessInJob.restype = wt.BOOL
+    if not job_name.startswith('MapGISVolume_'):
+        raise BridgeError('VOLUME_NATIVE_JOB_NAME')
+    job = win32job.OpenJobObject(win32job.JOB_OBJECT_QUERY | win32job.JOB_OBJECT_ASSIGN_PROCESS, False, job_name)
     try:
-        member=wt.BOOL()
-        if not kernel.IsProcessInJob(wt.HANDLE(-1),int(job),ct.byref(member)):raise BridgeError('VOLUME_NATIVE_JOB_QUERY')
+        member = wt.BOOL()
+        if not kernel.IsProcessInJob(wt.HANDLE(-1), int(job), ct.byref(member)):
+            raise BridgeError('VOLUME_NATIVE_JOB_QUERY')
         if not member.value:
             # Windows venv python.exe can be a redirector whose real Python
             # child starts before the launcher is assigned. Bind this helper
             # itself before any original application can be created.
-            win32job.AssignProcessToJobObject(job,win32api.GetCurrentProcess())
-        if not kernel.IsProcessInJob(wt.HANDLE(-1),int(job),ct.byref(member)) or not member.value:
+            win32job.AssignProcessToJobObject(job, win32api.GetCurrentProcess())
+        if not kernel.IsProcessInJob(wt.HANDLE(-1), int(job), ct.byref(member)) or not member.value:
             raise BridgeError('VOLUME_NATIVE_JOB_NOT_BOUND')
-    finally:job.Close()
-    gate=folder/'reader.ready.json'
-    while not gate.exists():
-        if time.monotonic()>deadline:raise BridgeError('VOLUME_NATIVE_JOB_GATE')
-        time.sleep(.02)
-    parent=json.loads(gate.read_text(encoding='utf8'))
-    if parent.get('action','inspect')!=action:raise BridgeError('VOLUME_NATIVE_ACTION_IDENTITY')
-    from mapgis_agent._volume_helpers import (VolumeControls, normalize_render_settings,
-                                              open_volume_and_read, render_volume, validate_readback)
+    finally:
+        job.Close()
 
-    options = normalize_render_settings(folder, parent, action, deadline, view_commands=VIEW_COMMANDS,
-                                        view_planes=VIEW_PLANES, file_sha=file_sha, error=BridgeError)
-    deadline = options.deadline
-    lineage=[psutil.Process(),*psutil.Process().parents()]
-    if parent['job_name']!=job_name or not any(p.pid==parent['pid'] and abs(p.create_time()-parent['start'])<1e-5 and p.exe()==parent['executable'] for p in lineage):
-        raise BridgeError('VOLUME_NATIVE_JOB_IDENTITY')
-    current=psutil.Process()
-    _save(folder/'reader.actual.json',{'pid':current.pid,'start':current.create_time(),'executable':current.exe(),'job_name':job_name})
-    cfg=json.loads((root/'config.local.json').read_text(encoding='utf8'))
-    if cfg.get('native_volume_private_ui') is not True or cfg.get('native_backend_legacy_dep_compatibility') is not True:raise BridgeError('VOLUME_NATIVE_ROUTE_NOT_ENABLED')
-    program=Path(cfg['mapgis_installation'])/'program';exe=program/'W60_Anly.exe'
-    if file_sha(program/'bas60.dll')!='680029d3ed7a04338a6799f1e16cab30d6e421d13e3d8c66bbeccb057a50ee24':raise BridgeError('VOLUME_NATIVE_BAS_PROFILE')
-    if file_sha(exe)!=EXE_SHA or source.suffix.lower() not in {'.3bn','.3dm'}:raise BridgeError('VOLUME_NATIVE_PROFILE')
+    gate = folder / 'reader.ready.json'
+    while not gate.exists():
+        if time.monotonic() > deadline:
+            raise BridgeError('VOLUME_NATIVE_JOB_GATE')
+        time.sleep(.02)
+    parent = json.loads(gate.read_text(encoding='utf8'))
+    if parent.get('action', 'inspect') != action:
+        raise BridgeError('VOLUME_NATIVE_ACTION_IDENTITY')
+    return parent
+
+
+def _reader_snapshot(root, source, digest, folder):
+    cfg = json.loads((root / 'config.local.json').read_text(encoding='utf8'))
+    if cfg.get('native_volume_private_ui') is not True or cfg.get('native_backend_legacy_dep_compatibility') is not True:
+        raise BridgeError('VOLUME_NATIVE_ROUTE_NOT_ENABLED')
+    program = Path(cfg['mapgis_installation']) / 'program'
+    exe = program / 'W60_Anly.exe'
+    if file_sha(program / 'bas60.dll') != '680029d3ed7a04338a6799f1e16cab30d6e421d13e3d8c66bbeccb057a50ee24':
+        raise BridgeError('VOLUME_NATIVE_BAS_PROFILE')
+    if file_sha(exe) != EXE_SHA or source.suffix.lower() not in {'.3bn', '.3dm'}:
+        raise BridgeError('VOLUME_NATIVE_PROFILE')
     # Parent checked dimensions, offsets, finite values and statistics before
-    # launching; this exact digest binds those checks to the native snapshot.
-    if file_sha(source)!=digest:raise BridgeError('STALE_SOURCE')
-    snapshot=folder/('input'+source.suffix.lower());shutil.copyfile(source,snapshot)
-    if file_sha(snapshot)!=digest:raise BridgeError('VOLUME_SNAPSHOT_DIFF')
+    # launching. This exact digest binds those checks to the native snapshot.
+    if file_sha(source) != digest:
+        raise BridgeError('STALE_SOURCE')
+    snapshot = folder / ('input' + source.suffix.lower())
+    shutil.copyfile(source, snapshot)
+    if file_sha(snapshot) != digest:
+        raise BridgeError('VOLUME_SNAPSHOT_DIFF')
+    return exe, snapshot
+
+
+def _desktop_api(kernel):
+    import ctypes as ct
+    from ctypes import wintypes as wt
+
     user=ct.WinDLL('user32',use_last_error=True)
     callback_type=ct.WINFUNCTYPE(wt.BOOL,wt.HWND,wt.LPARAM)
     user.EnumDesktopWindows.argtypes=[wt.HANDLE,callback_type,wt.LPARAM]
@@ -234,6 +225,198 @@ def _child(root,source,digest,folder,job_name,desktop_name,alias_path,action='in
     user.GetMenuStringW.argtypes=[wt.HMENU,wt.UINT,wt.LPWSTR,ct.c_int,wt.UINT]
     user.SendMessageTimeoutW.argtypes=[wt.HWND,wt.UINT,wt.WPARAM,wt.LPARAM,wt.UINT,wt.UINT,ct.POINTER(ct.c_size_t)]
     user.SendMessageTimeoutW.restype=ct.c_size_t
+    return user, callback_type
+
+
+@dataclass(frozen=True)
+class _VolumeWindows:
+    """Message and enumeration callbacks bound to one child and its private desktop."""
+
+    process: object
+    pid: int
+    desktop: SimpleNamespace
+    user: object
+    callback_type: object
+    deadline: float
+    folder: Path
+    notices: list[str]
+
+    def alive(self):
+        import win32con
+        import win32event
+        return win32event.WaitForSingleObject(self.process, 0) == win32con.WAIT_TIMEOUT
+
+    def guard(self, hwnd):
+        import win32gui
+        import win32process
+        if (not self.alive() or not win32gui.IsWindow(hwnd)
+                or win32process.GetWindowThreadProcessId(hwnd)[1] != self.pid):
+            raise BridgeError('VOLUME_NATIVE_WINDOW_IDENTITY')
+
+    def send(self, hwnd, message, wparam=0, lparam=0):
+        import ctypes as ct
+        self.guard(hwnd)
+        result = ct.c_size_t()
+        remaining = max(1, min(5000, int((self.deadline - time.monotonic()) * 1000)))
+        # A common file dialog can still be initializing after it first
+        # exposes its controls. Give its message thread time to respond.
+        # Never resend a timed-out mutation or outlive the job deadline.
+        if not self.user.SendMessageTimeoutW(hwnd, message, wparam, lparam, 1, remaining, ct.byref(result)):
+            raise BridgeError('VOLUME_NATIVE_MESSAGE_FAILED: ' + str(ct.get_last_error()))
+        return ct.c_ssize_t(result.value).value
+
+    def read_text(self, hwnd):
+        import ctypes as ct
+        import win32con
+        # GetWindowText does not retrieve another process's edit text.
+        length = self.send(hwnd, win32con.WM_GETTEXTLENGTH)
+        if not 0 <= length < 32768:
+            raise BridgeError('VOLUME_NATIVE_CONTROL_TEXT_SIZE')
+        value = ct.create_unicode_buffer(length + 2)
+        self.send(hwnd, win32con.WM_GETTEXT, len(value), ct.addressof(value))
+        return value.value
+
+    def _info_items(self, hwnd):
+        import ctypes as ct
+        import win32con
+        import win32gui
+        style = win32gui.GetWindowLong(hwnd, win32con.GWL_STYLE)
+        if style & 0x30 and not style & 0x40:
+            raise BridgeError('VOLUME_NATIVE_OWNERDRAW_LIST_UNSUPPORTED')
+        count = self.send(hwnd, 0x18B)
+        if not 0 <= count <= 10000:
+            raise BridgeError('VOLUME_NATIVE_INFO_COUNT')
+        items = []
+        for index in range(count):
+            length = self.send(hwnd, 0x18A, index)
+            if not 0 <= length < 16384:
+                raise BridgeError('VOLUME_NATIVE_INFO_TEXT')
+            text = ct.create_unicode_buffer(length + 2)
+            self.send(hwnd, 0x189, index, ct.addressof(text))
+            items.append(text.value)
+        return items
+
+    def children(self, hwnd):
+        import win32gui
+        result, errors = [], []
+
+        def child(child_hwnd, _):
+            try:
+                self.guard(child_hwnd)
+                item = {'hwnd': child_hwnd, 'class': win32gui.GetClassName(child_hwnd),
+                        'id': win32gui.GetDlgCtrlID(child_hwnd), 'text': win32gui.GetWindowText(child_hwnd)}
+                # Avoid WM_GETTEXT while the Shell file picker is initializing.
+                # File text is read explicitly after the picker settles.
+                if (item['class'] == 'ListBox' and item['id'] == 1000
+                        and win32gui.GetWindowText(hwnd) in {'三维离散数据模型信息', '立体模型信息'}):
+                    item['items'] = self._info_items(child_hwnd)
+                result.append(item)
+            except Exception as exc:
+                if win32gui.IsWindow(child_hwnd):
+                    errors.append(exc)
+            return True
+
+        win32gui.EnumChildWindows(hwnd, child, None)
+        if errors:
+            raise errors[0]
+        return result
+
+    def windows(self):
+        import ctypes as ct
+        import win32gui
+        import win32process
+        result, errors = [], []
+
+        @self.callback_type
+        def enum(hwnd, _):
+            try:
+                if win32process.GetWindowThreadProcessId(hwnd)[1] == self.pid:
+                    name = win32gui.GetClassName(hwnd)
+                    title = win32gui.GetWindowText(hwnd)
+                    result.append({'hwnd': hwnd, 'class': name, 'title': title, 'menu': win32gui.GetMenu(hwnd),
+                                   'visible': bool(win32gui.IsWindowVisible(hwnd)),
+                                   'children': self.children(hwnd) if name == '#32770' else []})
+            except Exception as exc:
+                if win32gui.IsWindow(hwnd):
+                    errors.append(exc)
+            return True
+
+        ct.set_last_error(0)
+        if not self.user.EnumDesktopWindows(self.desktop.handle, enum, 0) and ct.get_last_error():
+            raise ct.WinError(ct.get_last_error())
+        if errors:
+            raise errors[0]
+        return result
+
+    def _check_notices(self, items):
+        for item in items:
+            if (item['class'] == '#32770' and item['title'] == '请选择网络卡(狗)所在的计算机名或IP地址'
+                    and any(c['class'] == 'Static' and c['id'] == 1016 and '未发现MapGis USB狗' in c['text']
+                            for c in item['children'])):
+                raise BridgeError('VOLUME_NATIVE_ENVIRONMENT_UNAVAILABLE: original helper/USB support is not ready; no host or network selection attempted')
+            if item['class'] == '#32770' and item['title'] == '错误警告':
+                text = '\n'.join(c['text'] for c in item['children'] if c['class'] == 'Static')
+                # A newly created dialog can be visible before its text is set.
+                if not text.strip():
+                    continue
+                if not text.startswith('MapGis多用户服务器工作不正常'):
+                    raise BridgeError('VOLUME_NATIVE_UNEXPECTED_WARNING: ' + text)
+                if text not in self.notices:
+                    self.notices.append(text)
+
+    def wait(self, predicate):
+        while time.monotonic() < self.deadline:
+            if not self.alive():
+                raise BridgeError('VOLUME_NATIVE_APPLICATION_EXITED')
+            items = self.windows()
+            self._check_notices(items)
+            found = predicate(items)
+            if found:
+                return found
+            time.sleep(.05)
+        _save(self.folder / 'last-windows.json', {'pid': self.pid, 'windows': self.windows()})
+        raise BridgeError('VOLUME_NATIVE_UI_INCOMPLETE: diagnostic ' + str(self.folder / 'last-windows.json'))
+
+
+def _menu_contains(menu, target, depth=0):
+    import win32gui
+    if depth > 8:
+        raise BridgeError('VOLUME_NATIVE_MENU_DEPTH')
+    for index in range(win32gui.GetMenuItemCount(menu)):
+        if win32gui.GetMenuItemID(menu, index) == target:
+            return True
+        sub = win32gui.GetSubMenu(menu, index)
+        if sub and _menu_contains(sub, target, depth + 1):
+            return True
+    return False
+
+
+def _child(root,source,digest,folder,job_name,desktop_name,alias_path,action='inspect'):
+    import ctypes as ct
+    import win32con
+    import win32event
+    import win32gui
+    import win32process
+    import psutil
+
+    if action not in {'inspect','render'} or (action=='render' and source.suffix.lower()!='.3dm'):
+        raise BridgeError('VOLUME_NATIVE_ACTION')
+    deadline=time.monotonic()+(75 if action=='render' else 45)
+    kernel=ct.WinDLL('kernel32',use_last_error=True)
+    parent = _bind_reader_job(kernel, job_name, folder, action, deadline)
+    from mapgis_agent._volume_helpers import (VolumeControls, normalize_render_settings,
+                                              open_volume_and_read, render_volume, validate_readback)
+
+    options = normalize_render_settings(folder, parent, action, deadline, view_commands=VIEW_COMMANDS,
+                                        view_planes=VIEW_PLANES, file_sha=file_sha, error=BridgeError)
+    deadline = options.deadline
+    lineage=[psutil.Process(),*psutil.Process().parents()]
+    if parent['job_name']!=job_name or not any(p.pid==parent['pid'] and abs(p.create_time()-parent['start'])<1e-5 and p.exe()==parent['executable'] for p in lineage):
+        raise BridgeError('VOLUME_NATIVE_JOB_IDENTITY')
+    current=psutil.Process()
+    _save(folder/'reader.actual.json',{'pid':current.pid,'start':current.create_time(),'executable':current.exe(),'job_name':job_name})
+    exe, snapshot = _reader_snapshot(root, source, digest, folder)
+    user, callback_type = _desktop_api(kernel)
     notices = []
     process = thread = main = lines = pid = None
     forced = False
@@ -253,110 +436,15 @@ def _child(root,source,digest,folder,job_name,desktop_name,alias_path,action='in
             startup.dwFlags=win32con.STARTF_USESHOWWINDOW|0x80;startup.wShowWindow=win32con.SW_HIDE
             process,thread,pid,tid=win32process.CreateProcess(str(exe),None,None,None,False,
                 win32con.CREATE_NO_WINDOW,None,str(folder),startup)
-            import psutil
             app_identity={'pid':pid,'start':psutil.Process(pid).create_time(),'executable':str(exe),'desktop':desktop.name}
             _save(folder/'application.started.json',app_identity)
 
-            def alive():return win32event.WaitForSingleObject(process,0)==win32con.WAIT_TIMEOUT
-
-            def guard(hwnd):
-                if not alive() or not win32gui.IsWindow(hwnd) or win32process.GetWindowThreadProcessId(hwnd)[1]!=pid:
-                    raise BridgeError('VOLUME_NATIVE_WINDOW_IDENTITY')
-
-            def send(hwnd,message,wparam=0,lparam=0):
-                guard(hwnd);result=ct.c_size_t()
-                remaining=max(1,min(5000,int((deadline-time.monotonic())*1000)))
-                # A common file dialog can still be initializing after it first
-                # exposes its controls. Give its message thread time to respond;
-                # never resend a timed-out mutation or outlive the job deadline.
-                if not user.SendMessageTimeoutW(hwnd,message,wparam,lparam,1,remaining,ct.byref(result)):
-                    raise BridgeError('VOLUME_NATIVE_MESSAGE_FAILED: '+str(ct.get_last_error()))
-                return ct.c_ssize_t(result.value).value
-
-            def read_text(hwnd):
-                # GetWindowText does not retrieve another process's edit text.
-                length=send(hwnd,win32con.WM_GETTEXTLENGTH)
-                if not 0<=length<32768:raise BridgeError('VOLUME_NATIVE_CONTROL_TEXT_SIZE')
-                value=ct.create_unicode_buffer(length+2)
-                send(hwnd,win32con.WM_GETTEXT,len(value),ct.addressof(value))
-                return value.value
-
-            def children(hwnd):
-                result=[];errors=[]
-                def child(child_hwnd,_):
-                    try:
-                        guard(child_hwnd)
-                        item={'hwnd':child_hwnd,'class':win32gui.GetClassName(child_hwnd),'id':win32gui.GetDlgCtrlID(child_hwnd),'text':win32gui.GetWindowText(child_hwnd)}
-                        # Enumeration observes control identity without sending
-                        # WM_GETTEXT into a Shell dialog still initializing.
-                        # File text is read explicitly after the settled picker.
-                        if item['class']=='ListBox' and item['id']==1000 and win32gui.GetWindowText(hwnd) in {'三维离散数据模型信息','立体模型信息'}:
-                            style=win32gui.GetWindowLong(child_hwnd,win32con.GWL_STYLE)
-                            if style&0x30 and not style&0x40:raise BridgeError('VOLUME_NATIVE_OWNERDRAW_LIST_UNSUPPORTED')
-                            count=send(child_hwnd,0x18B)
-                            if not 0<=count<=10000:raise BridgeError('VOLUME_NATIVE_INFO_COUNT')
-                            item['items']=[]
-                            for index in range(count):
-                                length=send(child_hwnd,0x18A,index)
-                                if not 0<=length<16384:raise BridgeError('VOLUME_NATIVE_INFO_TEXT')
-                                text=ct.create_unicode_buffer(length+2)
-                                send(child_hwnd,0x189,index,ct.addressof(text));item['items'].append(text.value)
-                        result.append(item)
-                    except Exception as exc:
-                        if win32gui.IsWindow(child_hwnd):errors.append(exc)
-                    return True
-                win32gui.EnumChildWindows(hwnd,child,None)
-                if errors:raise errors[0]
-                return result
-
-            def windows():
-                result=[];errors=[]
-                @callback_type
-                def enum(hwnd,_):
-                    try:
-                        if win32process.GetWindowThreadProcessId(hwnd)[1]==pid:
-                            name=win32gui.GetClassName(hwnd);title=win32gui.GetWindowText(hwnd)
-                            result.append({'hwnd':hwnd,'class':name,'title':title,'menu':win32gui.GetMenu(hwnd),
-                                'visible':bool(win32gui.IsWindowVisible(hwnd)),'children':children(hwnd) if name=='#32770' else []})
-                    except Exception as exc:
-                        if win32gui.IsWindow(hwnd):errors.append(exc)
-                    return True
-                ct.set_last_error(0)
-                if not user.EnumDesktopWindows(desktop.handle,enum,0) and ct.get_last_error():raise ct.WinError(ct.get_last_error())
-                if errors:raise errors[0]
-                return result
-
-            def wait(predicate):
-                while time.monotonic()<deadline:
-                    if not alive():raise BridgeError('VOLUME_NATIVE_APPLICATION_EXITED')
-                    items=windows()
-                    for item in items:
-                        if (item['class']=='#32770' and item['title']=='请选择网络卡(狗)所在的计算机名或IP地址'
-                                and any(c['class']=='Static' and c['id']==1016 and '未发现MapGis USB狗' in c['text'] for c in item['children'])):
-                            raise BridgeError('VOLUME_NATIVE_ENVIRONMENT_UNAVAILABLE: original helper/USB support is not ready; no host or network selection attempted')
-                        if item['class']=='#32770' and item['title']=='错误警告':
-                            text='\n'.join(c['text'] for c in item['children'] if c['class']=='Static')
-                            # A newly created dialog is observable before its
-                            # Static controls have received their text.
-                            if not text.strip():continue
-                            if not text.startswith('MapGis多用户服务器工作不正常'):raise BridgeError('VOLUME_NATIVE_UNEXPECTED_WARNING: '+text)
-                            if text not in notices:notices.append(text)
-                    found=predicate(items)
-                    if found:return found
-                    time.sleep(.05)
-                _save(folder/'last-windows.json',{'pid':pid,'windows':windows()})
-                raise BridgeError('VOLUME_NATIVE_UI_INCOMPLETE: diagnostic '+str(folder/'last-windows.json'))
-
-            app=wait(lambda items:next((w for w in items if w['menu'] and w['class'].startswith('Afx:') and '空间分析子系统' in w['title']),None))
-            main=app['hwnd']
-            def contains(menu,target,depth=0):
-                if depth>8:raise BridgeError('VOLUME_NATIVE_MENU_DEPTH')
-                for index in range(win32gui.GetMenuItemCount(menu)):
-                    if win32gui.GetMenuItemID(menu,index)==target:return True
-                    sub=win32gui.GetSubMenu(menu,index)
-                    if sub and contains(sub,target,depth+1):return True
-                return False
-            controls = VolumeControls(main, deadline, user, guard, send, read_text, windows, wait, contains, BridgeError)
+            ui = _VolumeWindows(process, pid, desktop, user, callback_type, deadline, folder, notices)
+            app = ui.wait(lambda items: next((w for w in items if w['menu'] and w['class'].startswith('Afx:')
+                                              and '空间分析子系统' in w['title']), None))
+            main = app['hwnd']
+            controls = VolumeControls(main, deadline, user, ui.guard, ui.send, ui.read_text,
+                                      ui.windows, ui.wait, _menu_contains, BridgeError)
             lines, filename_attempts = open_volume_and_read(controls, app, source, snapshot, alias)
             if action == 'render':
                 render_result = render_volume(controls, options, folder, alias, digest, notices,

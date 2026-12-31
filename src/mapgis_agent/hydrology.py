@@ -11,13 +11,13 @@ from scipy.ndimage import label
 from shapely.geometry import shape,mapping
 from shapely.ops import unary_union
 
+from .foundation import BridgeError, file_sha, json_text, sha
 from .artifacts import begin_bundle,finish_bundle,fail_bundle,reconcile_bundle
-from .core import Bridge,BridgeError,json_text,sha
+from .core import Bridge
 from .creation import prepare_creation
-from .grid_analysis import _linear_scale
+from .terrain_runtime.terrain_metrics import _linear_scale
 from .grid_vectors import _grid_sources
-from .native_raster import _raster_sources,_snapshot_raster
-from .raster import file_sha
+from .raster_runtime.raster_io import _raster_sources,_snapshot_raster
 from .visibility import _checkpoint,_producer_alive
 
 

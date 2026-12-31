@@ -1,6 +1,8 @@
 """Hash-bound drillhole ledger, section and measured-depth logs in editable MapGIS."""
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import io
 import json
@@ -11,14 +13,14 @@ import shutil
 from openpyxl import load_workbook
 from shapely.geometry import LineString, Point, Polygon, box, mapping, shape
 
+from .foundation import BridgeError, file_sha, json_text, sha
 from .artifacts import begin_bundle, fail_bundle, finish_bundle
 from .borehole import _frame, _number, apparent_dip, validate_intervals
 from .borehole_charts import borehole_chart_spec
-from .core import BridgeError, json_text, sha
 from .creation import prepare_creation
+from .drilling.linework import chart_linework
 from .native_backend import native_file_info
 from .native_project import prepare_native_project, native_project_info
-from .raster import file_sha
 from .tables import write_literal_workbook
 
 
@@ -32,19 +34,34 @@ NUMERIC = {'easting', 'northing', 'elevation', 'md', 'inclination', 'azimuth', '
 VECTOR_TYPES = {'POLYGON': '.wp', 'LINE': '.wl', 'POINT': '.wt'}
 
 
-def _literal_rows(source, section):
-    if not isinstance(source, dict) or not {'file', 'expected_sha256'} <= set(source) <= {'file', 'expected_sha256', 'sheet'}:
-        raise BridgeError('DRILLHOLE_LEDGER_SOURCE: '+section)
-    path = Path(source['file']).resolve(strict=True)
+def _sheet_rows(workbook, sheet, section):
+    if sheet not in workbook:
+        raise BridgeError('DRILLHOLE_LEDGER_SHEET: '+str(sheet))
+    cells = workbook[sheet].iter_rows()
+    headers = [cell.value for cell in next(cells, ())]
+    if not headers or len(set(headers)) != len(headers):
+        raise BridgeError('DRILLHOLE_LEDGER_COLUMNS: '+section)
+    rows = []
+    for row in cells:
+        if any(cell.data_type == 'f' for cell in row):
+            raise BridgeError('BOREHOLE_FORMULA: '+section)
+        if any(cell.value is not None for cell in row):
+            rows.append(dict(zip(headers, (cell.value for cell in row))))
+    return rows
+
+
+def _read_tables(path, bindings):
+    """Read one immutable byte snapshot per file and verify every binding."""
     raw = path.read_bytes()
-    if sha(raw) != source['expected_sha256']:
-        raise BridgeError('STALE_SOURCE: '+path.name)
+    digest = sha(raw)
+    if any(source['expected_sha256'] != digest for _, source in bindings):
+        raise BridgeError('STALE_SOURCE: ' + path.name)
     suffix = path.suffix.lower()
     if suffix == '.json':
-        rows = json.loads(raw.decode('utf-8-sig'))
-        if isinstance(rows, dict):
-            rows = rows.get(section)
+        data = json.loads(raw.decode('utf-8-sig'))
+        tables = {kind: data.get(kind) if isinstance(data, dict) else data for kind, _ in bindings}
     elif suffix == '.csv':
+        section = bindings[0][0]
         table = csv.DictReader(io.StringIO(raw.decode('utf-8-sig'), newline=''))
         if not table.fieldnames or len(set(table.fieldnames)) != len(table.fieldnames):
             raise BridgeError('DRILLHOLE_LEDGER_COLUMNS: '+section)
@@ -54,26 +71,24 @@ def _literal_rows(source, section):
                 rows.append({key: float(value) if key in NUMERIC else value for key, value in row.items()})
             except (ValueError, TypeError) as error:
                 raise BridgeError('DRILLHOLE_LEDGER_NUMBER: '+section) from error
+        tables = {kind: rows for kind, _ in bindings}
     elif suffix == '.xlsx':
         workbook = load_workbook(io.BytesIO(raw), read_only=True, data_only=False, keep_links=False)
         try:
-            sheet = source.get('sheet', section)
-            if sheet not in workbook:
-                raise BridgeError('DRILLHOLE_LEDGER_SHEET: '+str(sheet))
-            cells = workbook[sheet].iter_rows()
-            headers = [cell.value for cell in next(cells, ())]
-            if not headers or len(set(headers)) != len(headers):
-                raise BridgeError('DRILLHOLE_LEDGER_COLUMNS: '+section)
-            rows = []
-            for row in cells:
-                if any(cell.data_type == 'f' for cell in row):
-                    raise BridgeError('BOREHOLE_FORMULA: '+section)
-                if any(cell.value is not None for cell in row):
-                    rows.append(dict(zip(headers, (cell.value for cell in row))))
+            tables = {kind: _sheet_rows(workbook, source.get('sheet', kind), kind)
+                      for kind, source in bindings}
         finally:
             workbook.close()
     else:
         raise BridgeError('DRILLHOLE_LEDGER_FORMAT: expected CSV, JSON or XLSX')
+    for kind, rows in tables.items():
+        _validate_table(rows, kind)
+    if file_sha(path) != digest:
+        raise BridgeError('STALE_DURING_TABLE_READ')
+    return tables, {'file': str(path), 'sha256': digest}
+
+
+def _validate_table(rows, section):
     required = set(REQUIRED[section]); allowed = required | ({'description'} if section == 'lithology' else set())
     if not isinstance(rows, list) or len(rows) > 100_000:
         raise BridgeError('DRILLHOLE_LEDGER_ROWS: '+section)
@@ -84,9 +99,6 @@ def _literal_rows(source, section):
             value = row[key]
             if (key in NUMERIC and not _number(value)) or (key not in NUMERIC and (not isinstance(value, str) or not value.strip())):
                 raise BridgeError('DRILLHOLE_LEDGER_LITERAL: '+section+'.'+key)
-    if file_sha(path) != source['expected_sha256']:
-        raise BridgeError('STALE_DURING_TABLE_READ')
-    return rows, {'file': str(path), 'sha256': source['expected_sha256']}
 
 
 def read_drillhole_ledger(sources, coordinate_frame):
@@ -94,11 +106,17 @@ def read_drillhole_ledger(sources, coordinate_frame):
     if not isinstance(sources, dict) or set(sources) != set(REQUIRED):
         raise BridgeError('DRILLHOLE_LEDGER: bind collar, survey, lithology and assay')
     tables, fingerprints = {}, []
-    for kind, source in sources.items():
-        rows, binding = _literal_rows(source, kind)
-        tables[kind] = rows
-        if binding not in fingerprints:
-            fingerprints.append(binding)
+    by_path = {}
+    for section, source in sources.items():
+        if not isinstance(source, dict) or not {'file', 'expected_sha256'} <= set(source) <= {'file', 'expected_sha256', 'sheet'}:
+            raise BridgeError('DRILLHOLE_LEDGER_SOURCE: '+section)
+        path = Path(source['file']).resolve(strict=True)
+        by_path.setdefault(path, []).append((section, source))
+    for path, bindings in by_path.items():
+        parsed, binding = _read_tables(path, bindings)
+        tables.update(parsed)
+        fingerprints.append(binding)
+    tables = {kind: tables[kind] for kind in sources}
     holes, assays, units = {}, {}, {}
     for row in tables['collar']:
         identity = row['hole_id']
@@ -189,7 +207,7 @@ def _jointed_lithology(section, width):
                 raise BridgeError('DRILLHOLE_SECTION_COLLAPSED: no drawable local trajectory tangent')
             a, b = -dy*width/(2*length), dx*width/(2*length)
             points.append((rows[index]['md'], (x+a, y+b), (x-a, y-b)))
-        marks[hole] = points
+        marks[hole] = ([point[0] for point in points], points)
     features = section['features']
     lines = [row for row in features['LINE']['features'] if row['properties']['ROLE'] != 'interval_border']
     for index, row in enumerate(lines, 1):
@@ -197,7 +215,8 @@ def _jointed_lithology(section, width):
     features['LINE']['features'] = lines
     for row in features['POLYGON']['features']:
         prop = row['properties']
-        pairs = [item for item in marks[prop['HOLE']] if prop['MD_TOP'] <= item[0] <= prop['MD_BASE']]
+        depths, points = marks[prop['HOLE']]
+        pairs = points[bisect_left(depths, prop['MD_TOP']):bisect_right(depths, prop['MD_BASE'])]
         polygon = Polygon([item[1] for item in pairs] + [item[2] for item in reversed(pairs)])
         if not polygon.is_valid or polygon.area <= 0:
             raise BridgeError('DRILLHOLE_SECTION_RIBBON: projected interval contacts cross')
@@ -282,6 +301,20 @@ def _write_exchange(spec, destination):
     write_literal_workbook(destination/'drillhole-ledger.xlsx', workbook)
 
 
+def _reopen_layers(root, dest, layers):
+    # Each read has a private BAS60 child and a separate snapshot. Keep the
+    # project order and propagate any child failure before publishing.
+    if any(Path(layer['file']).parent != dest for layer in layers):
+        raise BridgeError('DRILLHOLE_PROJECT_MEMBER_OUTSIDE_BUNDLE')
+
+    def inspect(layer):
+        info = native_file_info(root, layer['file'], layer['sha256'])
+        return {**info, 'file': f"{dest.name}/{Path(layer['file']).name}"}
+
+    with ThreadPoolExecutor(max_workers=len(VECTOR_TYPES)) as workers:
+        return list(workers.map(inspect, layers))
+
+
 def prepare_drillhole_assets(bridge, spec, request_id):
     """Publish the two native projects and their copied siblings as one bundle."""
     request_id = bridge.request_id(request_id)
@@ -301,9 +334,13 @@ def prepare_drillhole_assets(bridge, spec, request_id):
         key = 'geo-' + sha(request_id.encode())[:18]
         for mode in ('section', 'columns'):
             layers = []
+            shared = {}
             for kind, suffix in VECTOR_TYPES.items():
                 identifier = key+'-'+mode+suffix[1:]
-                prepare_creation(bridge, spec[mode]['features'][kind], {'name': mode+suffix, 'crs': frame,
+                collection = spec[mode]['features'][kind]
+                if kind == 'LINE':
+                    collection, shared = chart_linework(collection)
+                prepare_creation(bridge, collection, {'name': mode+suffix, 'crs': frame,
                                  'map_scale': 1}, identifier)
                 output = bridge.apply(identifier)
                 layers.append({'file': output['output'], 'expected_sha256': output['candidate_sha256']})
@@ -314,15 +351,10 @@ def prepare_drillhole_assets(bridge, spec, request_id):
             dest = files/mode
             shutil.copytree(native_project.parent, dest)
             independent = native_project_info(bridge.root, str(dest/name), file_sha(dest/name))
-            reopened = []
-            for layer in independent['layers']:
-                layer_path = Path(layer['file'])
-                if layer_path.parent != dest:
-                    raise BridgeError('DRILLHOLE_PROJECT_MEMBER_OUTSIDE_BUNDLE')
-                info = native_file_info(bridge.root, str(layer_path), layer['sha256'])
-                reopened.append({**info, 'file': f'{mode}/{layer_path.name}'})
-            result['projects'][mode] = {'file': f'{mode}/{name}', 'sha256': file_sha(dest/name),
+            reopened = _reopen_layers(bridge.root, dest, independent['layers'])
+            result['projects'][mode] = {'file': f'{mode}/{name}', 'sha256': independent['source_sha256'],
                 'fresh_project_reopen': independent['native_execution'], 'layers': reopened,
+                'shared_line_sources': shared,
                 'drawing': spec[mode]['drawing_contract'], 'unlogged_intervals': spec[mode]['unlogged_intervals'],
                 'assay_maxima': spec[mode].get('assay_maxima', {})}
         _write_exchange(spec, files/'exchange')

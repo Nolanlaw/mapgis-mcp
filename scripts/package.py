@@ -28,7 +28,7 @@ async def main():
         payloads[name] = source.read_bytes()
     manifest = {name: {"bytes": len(data), "sha256": digest(data)} for name, data in payloads.items()}
     version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
-    archive = ROOT / f"deliverables/mapgis-local-agent-{version}.zip"
+    archive = ROOT / f"deliverables/mapgis-mcp-{version}.zip"
     archive.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(archive, "x", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         for name, data in payloads.items():

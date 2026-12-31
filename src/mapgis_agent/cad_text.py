@@ -1,7 +1,6 @@
 """Explicit, hash-bound single-line font outlines, without font substitution."""
 from __future__ import annotations
 
-import hashlib
 import io
 import math
 import re
@@ -18,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt
 from shapely.geometry import LineString
 from shapely.ops import polygonize, unary_union
 
-from .core import BridgeError
+from .foundation import BridgeError, sha
 
 TEXT_TYPES={'TEXT','ATTRIB','ATTDEF','MTEXT'}
 
@@ -42,7 +41,7 @@ def load_fonts(bindings):
         data=file.read_bytes()
         total_bytes+=len(data)
         if total_bytes>256*1024*1024:raise BridgeError('DXF_FONT_LIMIT: request fonts exceed256MiB')
-        if hashlib.sha256(data).hexdigest()!=binding.expected_sha256:raise BridgeError('STALE_FONT')
+        if sha(data)!=binding.expected_sha256:raise BridgeError('STALE_FONT')
         try:
             font=TTFont(io.BytesIO(data),fontNumber=binding.face_index)
             if 'fvar' in font:raise BridgeError('DXF_FONT_VARIATION: variable axes need an explicit verified instance')

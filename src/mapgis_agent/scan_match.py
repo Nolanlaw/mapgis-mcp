@@ -11,8 +11,8 @@ import math
 import cv2
 import numpy as np
 
-from .core import BridgeError,json_text,sha
-from .raster import RasterWorkspace,affine_point,file_sha
+from .foundation import BridgeError, file_sha, sha, strict_json_text as json_text
+from .raster import RasterWorkspace, affine_point
 
 
 def match_scan_windows(raster:RasterWorkspace,source:dict,reference:dict,parameters:dict,request_id:str):

@@ -5,8 +5,10 @@ from pathlib import Path
 from typing import Literal
 from pydantic import BaseModel,ConfigDict,Field,StrictInt,field_validator
 from pymapgis.reader import _read_crs
-from .core import BridgeError,read_native,native_ids,annotation_text,sha,json_text
-from .raster import explicit_crs,file_sha
+from .foundation import BridgeError, file_sha, sha, strict_json_text as json_text
+from .io.crs_sidecar import explicit_crs
+from .io.native import annotation_text, native_ids
+from .snapshot import read_native
 
 class AnnotationFont(BaseModel):
     model_config=ConfigDict(extra='forbid',strict=True)

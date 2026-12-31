@@ -304,3 +304,12 @@ def test_sprint4_catalog_and_handoff_lifecycle_through_existing_generic_tools(tm
         assert bad.isError and bad.structuredContent['error_code'] == 'INTERCHANGE_INTEGRITY'
 
     asyncio.run(run())
+
+
+def test_wrong_tool_arguments_are_named_without_values(tmp_path):
+    from jsonschema import Draft202012Validator
+    from mapgis_agent.registry.lazy_tools import _argument_problems
+    schema = {'type': 'object', 'required': ['file'], 'properties': {'file': {'type': 'string'}, 'limit': {'maximum': 5}}}
+    text = _argument_problems({'path': 'secret', 'limit': 9}, set(schema['properties']), Draft202012Validator(schema))
+    assert 'path is not a known argument' in text and 'file is required' in text
+    assert 'limit does not satisfy maximum: 5' in text and 'secret' not in text

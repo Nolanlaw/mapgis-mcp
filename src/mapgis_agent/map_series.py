@@ -2,11 +2,15 @@
 from __future__ import annotations
 import csv,io,json,math,os,shutil,subprocess,uuid
 from pathlib import Path
-import cv2,numpy as np,psutil,rasterio
-from .core import Bridge,BridgeError,json_text,sha
-from .raster import file_sha
+import cv2,numpy as np,rasterio
+from .core import Bridge
+from .foundation import BridgeError, file_sha, json_text, sha
 from .tables import write_literal_workbook
-from .artifacts import begin_bundle,finish_bundle,fail_bundle,reconcile_bundle
+from .native_business.print_raster import check_tiff_ink
+from .artifacts import begin_bundle,finish_bundle,fail_bundle
+from .native_business.reconcile_helpers import (
+    read_context, record_producer, recover_bundle, require_sources_unchanged,
+)
 from .native_backend import backend_configuration
 from .native_project import _plot_inputs,native_project_info,prepare_project_plot,reconcile_project_plot
 from .native_plot import _view,_ghostscript,_render_check,_pixel_comparison,_matching_pixels,LOSSLESS_PDF_IMAGE_OPTIONS
@@ -85,8 +89,8 @@ def _check_pages(executable,stage,files,parameters,plots):
             _run(executable,['-sDEVICE=tiff24nc','-r'+str(parameters['dpi']),'-dFirstPage='+str(i),'-dLastPage='+str(i),
                 '-sOutputFile='+str(candidate),str(document)],diagnostics/f'tiff-{i:03d}.json')
             with rasterio.open(candidate) as raster:
-                if raster.count!=3 or raster.dtypes!=('uint8',)*3 or [raster.width,raster.height]!=[round(v*parameters['dpi']/25.4) for v in paper]:raise BridgeError('MAP_SERIES_TIFF_PROFILE')
-                if not any(np.any(raster.read(window=window)<245) for _,window in raster.block_windows(1)):raise BridgeError('MAP_SERIES_EMPTY_TIFF')
+                if raster.driver != 'GTiff' or raster.count!=3 or raster.dtypes!=('uint8',)*3 or [raster.width,raster.height]!=[round(v*parameters['dpi']/25.4) for v in paper]:raise BridgeError('MAP_SERIES_TIFF_PROFILE')
+                check_tiff_ink(raster, empty='MAP_SERIES_EMPTY_TIFF', insufficient='MAP_SERIES_INSUFFICIENT_INK')
                 if candidate!=tiff:
                     with rasterio.open(tiff) as existing:
                         if (existing.count!=raster.count or existing.dtypes!=raster.dtypes or existing.shape!=raster.shape
@@ -102,7 +106,7 @@ def _check_pages(executable,stage,files,parameters,plots):
 
 def _advance(bridge,request_id,stage,context,parameters,recovered=False):
     receipt=bridge.status(request_id)
-    if any(file_sha(Path(s['file']))!=s['sha256'] for s in receipt['sources']):raise BridgeError('STALE_SOURCE')
+    require_sources_unchanged(receipt['sources'])
     files=bridge.destination_path(stage/'files');files.mkdir(exist_ok=True)
     for source in receipt['sources']:_copy(Path(source['file']),files/Path(source['file']).name,source['sha256'])
     project=files/Path(context['info']['file']).name;readback=native_project_info(bridge.root,str(project),context['info']['source_sha256'])
@@ -137,7 +141,7 @@ def _advance(bridge,request_id,stage,context,parameters,recovered=False):
     if index.exists() and index.read_bytes()!=encoded:raise BridgeError('MAP_SERIES_INDEX_CHANGED')
     if not index.exists():index.write_bytes(encoded)
     write_literal_workbook(files/'pages.xlsx',{'图幅':rows})
-    if any(file_sha(Path(s['file']))!=s['sha256'] for s in receipt['sources']):raise BridgeError('STALE_SOURCE')
+    require_sources_unchanged(receipt['sources'])
     return finish_bundle(bridge,request_id,files,{'backend':'Original MapGIS project PS/EPS and existing Ghostscript multi-page PDF',
         'page_count':len(pages),'pages':pages,'native_project_reopen':readback,'source_preserved':True,
         'replayed':False,'reconciled_after_interruption':recovered,'mouse_or_keyboard_input':False,
@@ -154,20 +158,15 @@ def prepare_map_series(bridge,file,expected_sha256,parameters,request_id):
     stage,receipt,new=begin_bundle(bridge,payload,request_id,sources,'series.pdf')
     if not new:return receipt
     try:
-        owner=psutil.Process();(stage/'producer.json').write_text(json_text({'pid':os.getpid(),'start':owner.create_time(),'executable':owner.exe()}),encoding='utf8')
+        record_producer(stage)
         (stage/'series-context.json').write_text(context,encoding='utf8')
         return _advance(bridge,request_id,stage,json.loads(context),parameters)
     except Exception as error:fail_bundle(bridge,request_id,error);raise
 
+def _resume_series(bridge, request_id, stage, payload):
+    context = read_context(stage / 'series-context.json', payload, 'MAP_SERIES_RECOVERY_CONTEXT_CHANGED')
+    return _advance(bridge, request_id, stage, context, payload['parameters'], recovered=True)
+
+
 def reconcile_map_series(bridge,request_id):
-    receipt=bridge.status(request_id);stage=bridge.destination_path(receipt['stage'])
-    if receipt['state'] not in {'RUNNING','FAILED'} or (stage/'complete.json').is_file():return reconcile_bundle(bridge,request_id)
-    if receipt['state']=='RUNNING':
-        owner=json.loads((stage/'producer.json').read_text(encoding='utf8'))
-        try:
-            process=psutil.Process(owner['pid'])
-            if abs(process.create_time()-owner['start'])<.01 and process.exe()==owner['executable']:raise BridgeError('ARTIFACT_PRODUCER_RUNNING')
-        except psutil.NoSuchProcess:pass
-    context=stage/'series-context.json'
-    if file_sha(context)!=receipt['payload']['context_sha256']:raise BridgeError('MAP_SERIES_RECOVERY_CONTEXT_CHANGED')
-    return _advance(bridge,request_id,stage,json.loads(context.read_text(encoding='utf8')),receipt['payload']['parameters'],True)
+    return recover_bundle(bridge, request_id, _resume_series, guard_failed=False)

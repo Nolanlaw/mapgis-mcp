@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import rasterio
 from pydantic import BaseModel,ConfigDict,Field
-from .core import BridgeError
+from .foundation import BridgeError
 from .grid_analysis import _linear_scale
 from .native_backend import backend_configuration
 from .native_raster import _snapshot_raster,_native_image

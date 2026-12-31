@@ -13,11 +13,14 @@ from shapely import get_coordinates,union_all
 from shapely.geometry import LineString,Point,mapping
 from pymapgis.reader import _ATTR_HEADER_INDEX
 
+from .foundation import BridgeError, file_sha, json_text, scalar, sha
+from .io.crs_sidecar import explicit_crs
 from .artifacts import begin_bundle,finish_bundle,fail_bundle
 from .attributes import prepare_attribute_schema
-from .core import Bridge,BridgeError,json_text,read_native,native_ids,scalar,sha
+from .core import Bridge
+from .io.native import native_ids
+from .snapshot import read_native
 from .creation import prepare_creation
-from .raster import explicit_crs,file_sha
 
 
 class LabelOptions(BaseModel):
@@ -241,10 +244,7 @@ def _half_cell(distance,half_size,count,p):
     return index
 
 
-def prepare_sediment_numbering(bridge,file,expected_sha256,parameters,template,request_id):
-    p=parameters if isinstance(parameters,SedimentNumberingParameters) else SedimentNumberingParameters.model_validate(parameters)
-    name,stem=_template(template);path,before,reader,sections,factor=_source(file,expected_sha256,template,'POINT')
-    if template.get('style'):raise BridgeError('NUMBERING_PRESERVE_STYLE: sediment numbering retains all original native graphic bytes; style the new branch separately')
+def _numbering_fields(reader, p):
     cells=p.large_columns*p.large_rows
     if cells>1000000 or p.first_large_number+cells-1!=p.last_large_number:raise BridgeError('SAMPLE_GRID_RANGE: first/last numbers must match the explicit rows and columns')
     if p.boundary_tolerance_m>=min(p.large_width_m,p.large_height_m)/4:raise BridgeError('SAMPLE_GRID_TOLERANCE')
@@ -257,11 +257,16 @@ def prepare_sediment_numbering(bridge,file,expected_sha256,parameters,template,r
     if p.existing_id_field is not None and p.existing_id_field not in reader.data.columns:raise BridgeError('NUMBERING_EXISTING_FIELD')
     if len(set(p.reserved_sample_ids))!=len(p.reserved_sample_ids):raise BridgeError('NUMBERING_RESERVED_IDS')
     reserved={_identifier(value) for value in p.reserved_sample_ids};taken=set(reserved)
+    return names, taken
+
+
+def _grid_entries(reader, factor, p, taken):
     ox,oy=p.origin
     if p.origin_reference=='upper_left_cell_centre':
         left=ox-p.large_width_m/(2*factor);top=oy+p.large_height_m/(2*factor)
     else:left,top=ox,oy
     identities=native_ids(reader);entries=[];positions=set();existing=set()
+    previous = reader.data[p.existing_id_field].to_numpy() if p.existing_id_field else None
     for offset,(rid,point) in enumerate(zip(identities,reader.geom)):
         if point.geom_type!='Point':raise BridgeError('NUMBERING_SAMPLE_ANCHORS: POINT anchor coordinates required')
         position=(point.x,point.y)
@@ -274,7 +279,7 @@ def prepare_sediment_numbering(bridge,file,expected_sha256,parameters,template,r
         column=_half_cell(east,p.large_width_m/2,p.large_columns*2,p)
         row=_half_cell(south,p.large_height_m/2,p.large_rows*2,p)
         large=p.first_large_number+(row//2)*p.large_columns+column//2;small='ABCD'[(row%2)*2+column%2]
-        old=scalar(reader.data.iloc[offset][p.existing_id_field]) if p.existing_id_field else None
+        old=scalar(previous[offset]) if previous is not None else None
         frozen=None
         if old is not None and old!='':
             if not isinstance(old,str):raise BridgeError('NUMBERING_EXISTING_TEXT_ID: existing IDs need explicit text formatting before preservation')
@@ -286,6 +291,10 @@ def prepare_sediment_numbering(bridge,file,expected_sha256,parameters,template,r
         entries.append({'source_record_id':rid,'output_record_id':rid,'x_native':point.x,'y_native':point.y,
             'large_cell':large,'small_cell':small,'large_column':column//2,'large_row':row//2,
             'previous_id':old,'sample_id':frozen,'sequence':'','assignment_source':'preserved_existing' if frozen else 'generated','cell_prefix':prefix})
+    return identities, entries, existing
+
+
+def _allocate_ids(entries, taken, p):
     grouped={}
     for entry in entries:grouped.setdefault((entry['large_cell'],entry['small_cell']),[]).append(entry)
     skipped=[]
@@ -303,6 +312,16 @@ def prepare_sediment_numbering(bridge,file,expected_sha256,parameters,template,r
                 skipped.append(identifier)
             entry.update(sample_id=identifier,sequence=number);taken.add(identifier)
     for entry in entries:entry.pop('cell_prefix')
+    return skipped
+
+
+def prepare_sediment_numbering(bridge,file,expected_sha256,parameters,template,request_id):
+    p=parameters if isinstance(parameters,SedimentNumberingParameters) else SedimentNumberingParameters.model_validate(parameters)
+    name,stem=_template(template);path,before,reader,sections,factor=_source(file,expected_sha256,template,'POINT')
+    if template.get('style'):raise BridgeError('NUMBERING_PRESERVE_STYLE: sediment numbering retains all original native graphic bytes; style the new branch separately')
+    names, taken = _numbering_fields(reader, p)
+    identities, entries, existing = _grid_entries(reader, factor, p, taken)
+    skipped = _allocate_ids(entries, taken, p)
     fields=[{'name':str(column),'source':str(column)} for column in reader.data.columns]
     samples=[entry['sample_id'] for entry in entries];sequences=[entry['sequence'] for entry in entries]
     fields.extend([{'name':names['sample_id'],'type':'string','length':max(len(v.encode('gbk')) for v in samples),'default':''},
@@ -322,9 +341,10 @@ def prepare_sediment_numbering(bridge,file,expected_sha256,parameters,template,r
         after,checked,new_sections=read_native(target)
         if native_ids(checked)!=identities or any(before[a:a+n]!=after[b:b+m] for i,((a,n),(b,m)) in enumerate(zip(sections,new_sections)) if i!=_ATTR_HEADER_INDEX['POINT']):
             raise BridgeError('NUMBERING_NON_ATTRIBUTE_SECTION_CHANGED')
+        saved_columns = {name: checked.data[name].to_numpy() for name in names.values()}
         for offset,entry in enumerate(entries):
             for field,value in updates[str(entry['source_record_id'])].items():
-                if checked.data.iloc[offset][field]!=value:raise BridgeError('NUMBERING_ATTRIBUTE_READBACK')
+                if saved_columns[field][offset]!=value:raise BridgeError('NUMBERING_ATTRIBUTE_READBACK')
         if p.labels.enabled:
             labels=[_label(f'rid-{entry["source_record_id"]}',entry['source_record_id'],entry['sample_id'],entry['x_native'],entry['y_native'],p.labels,factor) for entry in entries]
             _layer(encoder,folder,labels,{k:template[k] for k in ('crs','map_scale')}|{'name':stem+'-labels.wt'},'labels')

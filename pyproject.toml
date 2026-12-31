@@ -3,10 +3,12 @@ requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
-name = "mapgis-local-agent"
-version = "3.0.0"
-description = "Local MapGIS 6.7 file tools, native workflows and reproducible map plans"
-requires-python = ">=3.12"
+name = "mapgis-mcp"
+version = "3.1.0"
+description = "Let AI assistants inspect, edit, compare and plot MapGIS 6.7 maps on your own computer"
+readme = "README.md"
+keywords = ["mapgis", "gis", "geology", "cartography", "mcp", "mcp-server", "ai-agent"]
+requires-python = ">=3.12,<3.14"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE.md"]
 classifiers = [
@@ -36,7 +38,12 @@ cad = ["ezdxf==1.4.5"]
 dev = ["pytest>=8", "mcp==1.30.0"]
 full = ["pyflwdir==0.5.12", "numba==0.68.1", "llvmlite==0.50.0", "opencv-python-headless==4.13.0.92", "ezdxf==1.4.5"]
 
+[project.urls]
+Homepage = "https://github.com/Nolanlaw/mapgis-mcp"
+Issues = "https://github.com/Nolanlaw/mapgis-mcp/issues"
+
 [project.scripts]
+mapgis-mcp = "mapgis_agent.command:main"
 mapgis-agent = "mapgis_agent.cli:main"
 mapgis-agent-mcp = "mapgis_agent:_mcp_main"
 mapgis-local-agent = "mapgis_agent:_mcp_main"
@@ -46,6 +53,7 @@ packages = ["src/mapgis_agent"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "workflows" = "mapgis_agent/workflows"
+"vendor/mapgis2shp/src/pymapgis" = "mapgis_agent/_patched/pymapgis"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

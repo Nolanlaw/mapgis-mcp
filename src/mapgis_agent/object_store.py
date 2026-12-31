@@ -4,17 +4,18 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
+import io
 import os
 from pathlib import Path
 import re
 import tempfile
 from typing import BinaryIO, Iterator
 
+from .foundation.digests import CHUNK_SIZE, file_sha256, sha
+from .foundation.exceptions import BridgeError
 
-CHUNK_SIZE = 1024 * 1024
 
-
-class ObjectStoreError(ValueError):
+class ObjectStoreError(BridgeError):
     pass
 
 
@@ -22,11 +23,6 @@ class ObjectStoreError(ValueError):
 class StoredObject:
     digest: str
     size: int
-
-
-def file_sha256(path: str | Path) -> str:
-    with Path(path).open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
 @contextmanager
@@ -81,6 +77,21 @@ class ContentAddressedStore:
         if self.root.resolve() != self.root:
             raise ObjectStoreError('ARTIFACT_OBJECT_PATH: store must be a project-local directory')
         self.root.mkdir(parents=True, exist_ok=True)
+        if expected_digest is not None:
+            target = self.path_for(expected_digest)
+            self._check_path(target)
+            if os.path.lexists(target):
+                digest = hashlib.sha256()
+                size = 0
+                with Path(source).open('rb') as stream:
+                    while chunk := stream.read(CHUNK_SIZE):
+                        digest.update(chunk)
+                        size += len(chunk)
+                obj = StoredObject(digest.hexdigest(), size)
+                if obj.digest != expected_digest:
+                    raise ObjectStoreError('ARTIFACT_CANDIDATE_CHANGED')
+                self._check_existing(target, obj)
+                return obj
         with Path(source).open('rb') as stream, _staged_copy(stream, self.root) as (staged, obj):
             if expected_digest is not None and obj.digest != expected_digest:
                 raise ObjectStoreError('ARTIFACT_CANDIDATE_CHANGED')
@@ -98,6 +109,41 @@ class ContentAddressedStore:
                         raise
                     self._check_existing(target, obj)
         return obj
+
+    def put_bytes(self, data: bytes) -> StoredObject:
+        """Seal an in-memory snapshot before its ledger reference becomes visible."""
+        obj = StoredObject(sha(data), len(data))
+        target = self.path_for(obj.digest)
+        self._check_path(target)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if os.path.lexists(target):
+            self._check_existing(target, obj)
+            return obj
+        with io.BytesIO(data) as source, _staged_copy(source, target.parent) as (staged, saved):
+            if saved != obj:
+                raise ObjectStoreError("ARTIFACT_CANDIDATE_CHANGED")
+            self._check_path(target)
+            if os.path.lexists(target):
+                self._check_existing(target, obj)
+            else:
+                try:
+                    os.replace(staged, target)
+                except OSError:
+                    if not os.path.lexists(target):
+                        raise
+                    self._check_existing(target, obj)
+        return obj
+
+    def read_bytes(self, digest: str) -> bytes:
+        path = self.path_for(digest)
+        self._check_path(path)
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError as exc:
+            raise ObjectStoreError("ARTIFACT_OBJECT_MISSING") from exc
+        if sha(data) != digest:
+            raise ObjectStoreError("ARTIFACT_OBJECT_CORRUPT")
+        return data
 
     def copy_to(self, digest: str, destination: str | Path, *, expected_size: int | None = None,
                 scratch: Path | None = None) -> StoredObject:

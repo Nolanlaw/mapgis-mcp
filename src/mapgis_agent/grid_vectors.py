@@ -11,10 +11,13 @@ from shapely.geometry import LineString,MultiPoint,Polygon,mapping
 from shapely.ops import unary_union
 
 from .artifacts import begin_bundle,finish_bundle,fail_bundle
-from .core import Bridge,BridgeError,json_text,read_native,require_native_crs,sha
+from .core import Bridge
+from .foundation import BridgeError, sha, strict_json_text as json_text
+from .io.native import require_native_crs
+from .snapshot import read_native
 from .creation import prepare_creation
 from .native_terrain import read_grid
-from .raster import explicit_crs
+from .io.crs_sidecar import explicit_crs
 
 
 def _grid_sources(path,digest,frame):

@@ -4,8 +4,7 @@ from __future__ import annotations
 from contextlib import closing
 import datetime as dt
 from decimal import Decimal
-import hashlib
-import json,math,shutil,sqlite3,tempfile
+import math,shutil,sqlite3,tempfile
 from pathlib import Path
 from typing import Literal
 
@@ -13,10 +12,11 @@ from pydantic import BaseModel,ConfigDict,Field
 
 from .artifacts import begin_bundle,finish_bundle,fail_bundle
 from .attributes import prepare_attribute_schema
-from .core import Bridge,BridgeError,json_text,native_ids,read_native,scalar
-from .database_sources import DatabaseSource,read_snapshot,source_references,_identifier,_dbf_read,_access_read,_access_value,_append_row,write_dbf_copy
+from .database_sources import DatabaseSource, read_snapshot, source_references, _identifier, _access_value, _append_row, write_dbf_copy
+from .exchange_io.companions import companion_guard, preserve_frame
+from .foundation import BridgeError, json_text, scalar, sha
+from .snapshot import read_snapshot as read_native_snapshot
 from .geochemistry_statistics import _write_workbook
-from .raster import file_sha
 from .table_join import JoinColumn,JoinParameters,_key
 
 
@@ -102,7 +102,7 @@ def database_info(bridge,source,limit=20):
         values=[]
         for value in row:
             if isinstance(value,str) and len(value)>1024:value={'type':'text','length':len(value),'prefix':value[:1024],'truncated':True}
-            elif isinstance(value,bytes) and len(value)>512:value={'type':'bytes','length':len(value),'prefix_hex':value[:512].hex(),'sha256':hashlib.sha256(value).hexdigest(),'truncated':True}
+            elif isinstance(value,bytes) and len(value)>512:value={'type':'bytes','length':len(value),'prefix_hex':value[:512].hex(),'sha256':sha(value),'truncated':True}
             else:value=_encoded(value)
             values.append(value)
         entry={'source_row_id':rid,'values':values};size+=len(json_text(entry).encode('utf8'))
@@ -113,12 +113,43 @@ def database_info(bridge,source,limit=20):
         'source_references':refs,'source_preserved':True,'semantics':{k:v for k,v in data.items() if k not in {'columns','rows','row_ids'}}}
 
 
+def _join_updates(data, index, keys, converted, snapshot, p):
+    native_keys = snapshot.readonly_reader_facade().data[p.native_key].tolist()
+    lookup={key:i for i,key in enumerate(keys)};updates={};mapping=[];used=set();missing=[]
+    for rid, native_key in zip(snapshot.ids, native_keys, strict=True):
+        key=_key(scalar(native_key),p.key_mode);row_index=lookup.get(key)
+        if row_index is None:
+            missing.append(rid)
+            if p.unmatched=='error':raise BridgeError('JOIN_MISSING_KEYS')
+        else:used.add(row_index)
+        record={}
+        for i,c in enumerate(p.columns):
+            spec=c.model_fields_set
+            if row_index is None:
+                if 'missing_value' not in spec:raise BridgeError('JOIN_MISSING_VALUE: '+c.name)
+                value=c.missing_value
+            else:
+                value=converted[i][row_index]
+                if value is None:
+                    if 'null_value' not in spec:raise BridgeError('JOIN_NULL_VALUE: '+c.name)
+                    value=c.null_value
+            record[c.name]=value
+            if c.null_flag:record[c.null_flag]=-1 if row_index is None else int(converted[i][row_index] is None)
+        updates[str(rid)]=record
+        mapping.append({'native_record_id':rid,'source_row_id':data['row_ids'][row_index] if row_index is not None else None,
+            'database_key':_encoded(data['rows'][row_index][index[p.table_key]]) if row_index is not None else None})
+    return updates, mapping, used, missing
+
+
 def prepare_database_join(bridge,file,expected_sha256,database,parameters,request_id):
+    from .core import Bridge
+
     source=DatabaseSource.model_validate(database);p=DatabaseJoinParameters.model_validate(parameters)
     path=Path(file).resolve(strict=True);_,refs=source_references(source)
     payload={'operation':'database.join','protocol':1,'file':str(path),'expected_sha256':expected_sha256,
         'database':source.model_dump(),'parameters':p.model_dump(exclude_unset=True)}
-    sources=[{'file':str(path),'sha256':expected_sha256},*refs]
+    native = read_native_snapshot(path, expected_sha256=expected_sha256)
+    sources = [{"file": str(path), "sha256": expected_sha256}, *refs, companion_guard(native)]
     stage,receipt,new=begin_bundle(bridge,payload,request_id,sources,path.name)
     if not new:return receipt
     try:
@@ -139,46 +170,25 @@ def prepare_database_join(bridge,file,expected_sha256,database,parameters,reques
                 for row,value in zip(cells,values):row.append(int(value is None))
                 columns.append({'source':flag,'name':c.null_flag,'type':'short','missing_value':-1})
         workbook=stage/'source-values.xlsx';_write_workbook(workbook,{'Data':[headers,*cells]})
-        _,reader,_=read_native(path);identities=native_ids(reader)
-        if p.native_key not in reader.data.columns or not 1<=len(identities)<=200000:raise BridgeError('DATABASE_NATIVE_KEY_OR_ROWS')
+        identities = native.ids
+        if p.native_key not in native.attr_columns or not 1<=len(identities)<=200000:raise BridgeError('DATABASE_NATIVE_KEY_OR_ROWS')
         if len(identities)*len(columns)>2000000:raise BridgeError('DATABASE_LIMIT')
-        occupied={str(name).casefold() for name in reader.data.columns}
+        occupied={str(name).casefold() for name in native.attr_columns}
         for c in p.columns:
             for name in [c.name,*([c.null_flag] if c.null_flag else [])]:
                 if name.casefold() in occupied:raise BridgeError('JOIN_TARGET_EXISTS')
                 occupied.add(name.casefold())
-        lookup={key:i for i,key in enumerate(keys)};updates={};mapping=[];used=set();missing=[]
-        for position,rid in enumerate(identities):
-            key=_key(scalar(reader.data[p.native_key].iloc[position]),p.key_mode);row_index=lookup.get(key)
-            if row_index is None:
-                missing.append(rid)
-                if p.unmatched=='error':raise BridgeError('JOIN_MISSING_KEYS')
-            else:used.add(row_index)
-            record={}
-            for i,c in enumerate(p.columns):
-                spec=c.model_dump(exclude_unset=True)
-                if row_index is None:
-                    if 'missing_value' not in spec:raise BridgeError('JOIN_MISSING_VALUE: '+c.name)
-                    value=c.missing_value
-                else:
-                    value=converted[i][row_index]
-                    if value is None:
-                        if 'null_value' not in spec:raise BridgeError('JOIN_NULL_VALUE: '+c.name)
-                        value=c.null_value
-                record[c.name]=value
-                if c.null_flag:record[c.null_flag]=-1 if row_index is None else int(converted[i][row_index] is None)
-            updates[str(rid)]=record
-            mapping.append({'native_record_id':rid,'source_row_id':data['row_ids'][row_index] if row_index is not None else None,
-                'database_key':_encoded(data['rows'][row_index][index[p.table_key]]) if row_index is not None else None})
-        fields=[{'name':str(name),'source':str(name)} for name in reader.data.columns]
+        updates, mapping, used, missing = _join_updates(data, index, keys, converted, native, p)
+        fields=[{'name':str(name),'source':str(name)} for name in native.attr_columns]
         defaults={'string':'','byte':0,'short':0,'int':0,'float':0.,'double':0.,'date':None,'time':'00:00:00'}
         for c in p.columns:
             fields.append({'name':c.name,'type':c.type,'default':defaults[c.type],**({'length':c.length} if c.length is not None else {})})
             if c.null_flag:fields.append({'name':c.null_flag,'type':'short','default':0})
         encoder=Bridge(stage/'encoder');input_folder=encoder.root/'work/input';input_folder.mkdir(parents=True)
-        snapshot=input_folder/path.name;shutil.copyfile(path,snapshot)
+        snapshot=input_folder/path.name;snapshot.write_bytes(native.blob)
         prepare_attribute_schema(encoder,str(snapshot),expected_sha256,fields,'join',attribute_updates=updates)
         joined=encoder.apply('join');folder=stage/'files';folder.mkdir();target=folder/path.name;shutil.copyfile(joined['output'],target)
+        preserve_frame(native, target)
         metrics={'native_features':len(identities),'matched_features':len(identities)-len(missing),'unmatched_features':len(missing),
             'table_rows':len(data['rows']),'used_table_rows':len(used),'unused_table_rows':len(data['rows'])-len(used)}
         report={'schema':'mapgis-agent/database-join/1','database':source.model_dump(),'parameters':payload['parameters'],'sources':sources,
@@ -342,25 +352,28 @@ def prepare_database_writeback(bridge,file,expected_sha256,database,parameters,r
     stage,receipt,new=begin_bundle(bridge,payload,request_id,[{'file':str(path),'sha256':expected_sha256},*refs],output_name)
     if not new:return receipt
     try:
-        _,reader,_=read_native(path)
-        if p.native_key not in reader.data.columns or not 1<=len(reader.geom)<=200000:raise BridgeError('DATABASE_NATIVE_KEY_OR_ROWS')
-        if len(reader.geom)*len(p.columns)>2000000:raise BridgeError('DATABASE_LIMIT')
+        native = read_native_snapshot(path, expected_sha256=expected_sha256)
+        if p.native_key not in native.attr_columns or not 1<=len(native.ids)<=200000:raise BridgeError('DATABASE_NATIVE_KEY_OR_ROWS')
+        if len(native.ids)*len(p.columns)>2000000:raise BridgeError('DATABASE_LIMIT')
         copy,data,_=read_snapshot(source,stage/'database-snapshot');names,key_column,lookup=_keyed(data,p.table_key,p.key_mode)
         if len({c.database for c in p.columns})!=len(p.columns) or any(c.database==p.table_key for c in p.columns):raise BridgeError('DATABASE_WRITEBACK_COLUMNS: distinct existing targets; key is immutable')
         for c in p.columns:
-            if c.native not in reader.data.columns or c.database not in names or c.null_flag is not None and c.null_flag not in reader.data.columns:raise BridgeError('DATABASE_COLUMN')
+            if c.native not in native.attr_columns or c.database not in names or c.null_flag is not None and c.null_flag not in native.attr_columns:raise BridgeError('DATABASE_COLUMN')
         updates={};provenance=[];duplicates={};unmatched=[]
-        for index,rid in enumerate(native_ids(reader)):
-            key=_key(scalar(reader.data[p.native_key].iloc[index]),p.key_mode)
+        needed = {p.native_key, *(c.native for c in p.columns), *(c.null_flag for c in p.columns if c.null_flag)}
+        data_frame = native.readonly_reader_facade().data
+        columns = {name: data_frame[name].tolist() for name in needed}
+        for index,rid in enumerate(native.ids):
+            key=_key(scalar(columns[p.native_key][index]),p.key_mode)
             if key not in lookup:
                 unmatched.append(rid)
                 if p.unmatched=='error':raise BridgeError('DATABASE_UNMATCHED_NATIVE_KEY')
                 continue
             row_index=lookup[key];record={}
             for c in p.columns:
-                flag=scalar(reader.data[c.null_flag].iloc[index]) if c.null_flag else 0
+                flag=scalar(columns[c.null_flag][index]) if c.null_flag else 0
                 if type(flag) is not int or flag not in (0,1):raise BridgeError('DATABASE_NULL_FLAG: only0/1 may write; -1=unmatched must be resolved explicitly')
-                record[c.database]=None if flag==1 else _convert(scalar(reader.data[c.native].iloc[index]),c.value_mode,True)
+                record[c.database]=None if flag==1 else _convert(scalar(columns[c.native][index]),c.value_mode,True)
             if row_index in updates:
                 if p.native_duplicates=='error' or updates[row_index]!=record:raise BridgeError('DATABASE_DUPLICATE_NATIVE_KEY: explicit identical policy requires equal values/state')
                 duplicates.setdefault(str(data['row_ids'][row_index]),[]).append(rid)
@@ -373,7 +386,7 @@ def prepare_database_writeback(bridge,file,expected_sha256,database,parameters,r
         folder=stage/'files';folder.mkdir();target=folder/output_name;shutil.copyfile(copy,target)
         if source.format=='dbf':target.with_suffix('.cpg').write_text(source.encoding,encoding='ascii')
         report={'schema':'mapgis-agent/database-writeback/1','database':source.model_dump(),'parameters':payload['parameters'],'native_sha256':expected_sha256,
-            'metrics':{'native_features':len(reader.geom),'database_rows':len(data['rows']),'updated_rows':len(updates),'unmatched_native_records':len(unmatched)},
+            'metrics':{'native_features':len(native.ids),'database_rows':len(data['rows']),'updated_rows':len(updates),'unmatched_native_records':len(unmatched)},
             'row_mapping':provenance,'duplicate_native_records':duplicates,'unmatched_native_record_ids':unmatched,
             'source_preserved':True,'write_details':details,'output_scope':
                 'New isolated Access file containing only this table data, field types and sizes; query/macro/default/index/relationship/other field properties not copied. Source database retained unchanged.' if source.format=='access' else

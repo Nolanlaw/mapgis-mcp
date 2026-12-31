@@ -33,9 +33,13 @@
     "url": "https://gi.mnr.gov.cn/202504/P020250429414585946484.pdf",
     "tables": [
       2,
-      6
+      6,
+      9,
+      10,
+      11,
+      17
     ],
-    "scope": "Representative printed RGB entries. CMYK designators are separate from native Slib indices. Project exceptions can authorize other units or alternative colors."
+    "scope": "Representative printed RGB entries. CMYK designators are separate from native Slib indices. Project exceptions can authorize other units or alternative colors. RGB ranges are validation envelopes, not official tolerances. For Pt, Ar and undated rocks, the listed sample is a representative swatch only. Prefer age-specific units and patterns where available."
   },
   "codes": {
     "Q": {
@@ -315,7 +319,30 @@
     },
     "γ": {
       "name": "花岗岩",
-      "color_basis": "Refer to age-specific acid intrusive rock entries in table 6."
+      "color_basis": "Refer to age-specific acid intrusive rock entries in table 6.",
+      "color_codes": [
+        "M70Y30"
+      ],
+      "recommended_rgb": [
+        255,
+        77,
+        179
+      ],
+      "rgb": [
+        [
+          [
+            230,
+            38,
+            0
+          ],
+          [
+            255,
+            153,
+            230
+          ]
+        ]
+      ],
+      "representative_unit": "Mz"
     },
     "Kγ": {
       "name": "白垩纪花岗岩示例",
@@ -341,6 +368,415 @@
           ]
         ]
       ]
+    },
+    "J": {
+      "name": "侏罗系",
+      "color_codes": [
+        "C80M5"
+      ],
+      "recommended_rgb": [
+        51,
+        242,
+        255
+      ],
+      "rgb": [
+        [
+          [
+            51,
+            224,
+            224
+          ],
+          [
+            230,
+            255,
+            255
+          ]
+        ]
+      ]
+    },
+    "T": {
+      "name": "三叠系",
+      "color_codes": [
+        "C15M50"
+      ],
+      "recommended_rgb": [
+        217,
+        128,
+        255
+      ],
+      "rgb": [
+        [
+          [
+            217,
+            128,
+            255
+          ],
+          [
+            255,
+            240,
+            255
+          ]
+        ]
+      ]
+    },
+    "P": {
+      "name": "二叠系",
+      "color_codes": [
+        "M20Y100K6"
+      ],
+      "recommended_rgb": [
+        240,
+        192,
+        0
+      ],
+      "rgb": [
+        [
+          [
+            218,
+            175,
+            0
+          ],
+          [
+            255,
+            240,
+            179
+          ]
+        ]
+      ]
+    },
+    "C": {
+      "name": "石炭系",
+      "color_codes": [
+        "Y10K35"
+      ],
+      "recommended_rgb": [
+        166,
+        166,
+        149
+      ],
+      "rgb": [
+        [
+          [
+            135,
+            153,
+            149
+          ],
+          [
+            245,
+            245,
+            240
+          ]
+        ]
+      ]
+    },
+    "D": {
+      "name": "泥盆系",
+      "color_codes": [
+        "C35M55Y55"
+      ],
+      "recommended_rgb": [
+        166,
+        115,
+        115
+      ],
+      "rgb": [
+        [
+          [
+            166,
+            109,
+            91
+          ],
+          [
+            245,
+            237,
+            228
+          ]
+        ]
+      ]
+    },
+    "S": {
+      "name": "志留系",
+      "color_codes": [
+        "C30M15Y100"
+      ],
+      "recommended_rgb": [
+        179,
+        217,
+        0
+      ],
+      "rgb": [
+        [
+          [
+            168,
+            191,
+            0
+          ],
+          [
+            237,
+            255,
+            175
+          ]
+        ]
+      ]
+    },
+    "O": {
+      "name": "奥陶系",
+      "color_codes": [
+        "C70Y55"
+      ],
+      "recommended_rgb": [
+        77,
+        255,
+        115
+      ],
+      "rgb": [
+        [
+          [
+            77,
+            237,
+            109
+          ],
+          [
+            217,
+            255,
+            230
+          ]
+        ]
+      ]
+    },
+    "Є": {
+      "name": "寒武系",
+      "color_codes": [
+        "C65M20Y50"
+      ],
+      "recommended_rgb": [
+        89,
+        204,
+        128
+      ],
+      "rgb": [
+        [
+          [
+            86,
+            204,
+            64
+          ],
+          [
+            230,
+            255,
+            217
+          ]
+        ]
+      ]
+    },
+    "Pt": {
+      "name": "元古宇",
+      "color_codes": [
+        "M35Y70"
+      ],
+      "recommended_rgb": [
+        255,
+        166,
+        77
+      ],
+      "rgb": [
+        [
+          [
+            157,
+            135,
+            62
+          ],
+          [
+            255,
+            204,
+            209
+          ]
+        ]
+      ],
+      "representative_unit": "Pt₂"
+    },
+    "Ar": {
+      "name": "太古宇",
+      "color_codes": [
+        "M35K10"
+      ],
+      "recommended_rgb": [
+        230,
+        149,
+        230
+      ],
+      "rgb": [
+        [
+          [
+            204,
+            104,
+            204
+          ],
+          [
+            242,
+            206,
+            242
+          ]
+        ]
+      ],
+      "representative_unit": "Ar₂"
+    },
+    "δ": {
+      "name": "闪长岩",
+      "color_codes": [
+        "C85M15"
+      ],
+      "recommended_rgb": [
+        38,
+        217,
+        255
+      ],
+      "rgb": [
+        [
+          [
+            0,
+            182,
+            235
+          ],
+          [
+            84,
+            230,
+            255
+          ]
+        ]
+      ],
+      "representative_unit": "Ph"
+    },
+    "ν": {
+      "name": "辉长岩",
+      "color_codes": [
+        "C70M5Y80"
+      ],
+      "recommended_rgb": [
+        77,
+        242,
+        51
+      ],
+      "rgb": [
+        [
+          [
+            0,
+            191,
+            0
+          ],
+          [
+            77,
+            255,
+            77
+          ]
+        ]
+      ],
+      "representative_unit": "Ph"
+    },
+    "Σ": {
+      "name": "超基性岩",
+      "color_codes": [
+        "C45M65"
+      ],
+      "recommended_rgb": [
+        140,
+        89,
+        255
+      ],
+      "rgb": [
+        [
+          [
+            51,
+            38,
+            242
+          ],
+          [
+            153,
+            153,
+            255
+          ]
+        ]
+      ],
+      "representative_unit": "Ph"
+    },
+    "β": {
+      "name": "玄武岩",
+      "color_codes": [
+        "M5Y35"
+      ],
+      "recommended_rgb": [
+        255,
+        242,
+        166
+      ],
+      "rgb": [
+        [
+          [
+            247,
+            242,
+            166
+          ],
+          [
+            255,
+            255,
+            166
+          ]
+        ]
+      ],
+      "representative_unit": "N₂",
+      "color_basis": "Table 17, Neogene ground color. Superimpose basalt pattern C100Y100K30 (RGB 0,179,0)."
+    },
+    "∈": {
+      "name": "寒武系",
+      "color_codes": [
+        "C65M20Y50"
+      ],
+      "recommended_rgb": [
+        89,
+        204,
+        128
+      ],
+      "rgb": [
+        [
+          [
+            86,
+            204,
+            64
+          ],
+          [
+            230,
+            255,
+            217
+          ]
+        ]
+      ],
+      "alias_of": "Є"
+    },
+    "Cm": {
+      "name": "寒武系",
+      "color_codes": [
+        "C65M20Y50"
+      ],
+      "recommended_rgb": [
+        89,
+        204,
+        128
+      ],
+      "rgb": [
+        [
+          [
+            86,
+            204,
+            64
+          ],
+          [
+            230,
+            255,
+            217
+          ]
+        ]
+      ],
+      "alias_of": "Є"
     }
   },
   "exceptions": []

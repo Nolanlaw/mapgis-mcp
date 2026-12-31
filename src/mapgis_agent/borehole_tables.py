@@ -2,8 +2,7 @@
 from __future__ import annotations
 from pathlib import Path
 from openpyxl import load_workbook
-from .core import BridgeError
-from .raster import file_sha
+from .foundation import BridgeError, file_sha
 from .tables import read_table
 from .borehole import borehole_trajectory,validate_intervals,_frame
 

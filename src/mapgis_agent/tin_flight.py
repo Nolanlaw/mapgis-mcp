@@ -4,7 +4,8 @@ import re
 from typing import Annotated
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
-from .core import BridgeError
+
+from .foundation import BridgeError
 
 
 class TinFlightParameters(BaseModel):

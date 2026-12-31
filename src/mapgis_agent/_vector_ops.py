@@ -4,22 +4,28 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 
+import numpy as np
 from pyproj.transformer import TransformerGroup
-from shapely import get_parts, polygonize_full, unary_union, set_precision, STRtree, line_merge, reverse, segmentize
-from shapely.geometry import mapping, shape, MultiLineString
-from shapely.ops import transform, split, substring
+import shapely
+from shapely import get_parts, polygonize_full, unary_union, STRtree, line_merge
+from shapely.geometry import mapping, shape
+from shapely.ops import split, substring
 from shapely.affinity import affine_transform
 
+from .foundation import BridgeError, json_text
+from .io.crs_sidecar import explicit_crs
 
-from .core import BridgeError, json_text
-from .raster import explicit_crs
+
+
+
+_PROJECT_2D_ERROR = "NATIVE_2D_REQUIRED: explicit Z/M handling is required before 2D CRS transformation"
 
 
 @dataclass(frozen=True)
 class _Context:
     operation_id: str
     source: list[dict]
-    geometries: list
+    geometries: list | np.ndarray
     parameters: dict
     qa: dict
     crs: object
@@ -103,7 +109,7 @@ def _merge_lines(context):
         chosen = next((f for f in source if f['id'] == selected), None)
         if chosen is None:
             raise BridgeError('EDIT_UNKNOWN_FEATURE')
-    merged = line_merge(MultiLineString(geometries), directed=directed)
+    merged = line_merge(shapely.multilinestrings(geometries), directed=directed)
     if merged.is_empty or merged.geom_type != 'LineString':
         raise BridgeError('MERGE_NOT_CONTIGUOUS: endpoints and direction must agree; no implicit snap')
     qa.update(merged_source_ids=[f['id'] for f in source], attribute_source_id=chosen['id'], directed=directed,
@@ -126,7 +132,7 @@ def _transform_lines(context):
             raise BridgeError('EDIT_FINITE_PARAMETER: ' + name)
         return value
     if operation_id == 'line.reverse':
-        transformed = [reverse(g) for g in geometries]
+        transformed = shapely.reverse(geometries)
     elif operation_id == 'line.offset':
         distance = number('distance')
         segments = parameters.get('quad_segs', 8)
@@ -136,7 +142,8 @@ def _transform_lines(context):
                 or join not in {'round', 'bevel', 'mitre'} or type(mitre) not in (int, float)
                 or not math.isfinite(mitre) or mitre <= 0):
             raise BridgeError('OFFSET_PARAMETERS')
-        transformed = [g.offset_curve(distance, quad_segs=segments, join_style=join, mitre_limit=mitre) for g in geometries]
+        transformed = shapely.offset_curve(geometries, distance, quad_segs=segments,
+                                           join_style=join, mitre_limit=mitre)
         qa.update(distance=distance, side='left' if distance > 0 else 'right', quad_segs=segments, join_style=join, mitre_limit=mitre)
     elif operation_id == 'line.substring':
         start, end = number('start'), number('end')
@@ -149,13 +156,131 @@ def _transform_lines(context):
         maximum = number('max_segment_length')
         if maximum <= 0:
             raise BridgeError('DENSIFY_POSITIVE_LENGTH')
-        transformed = [segmentize(g, maximum) for g in geometries]
+        transformed = shapely.segmentize(geometries, maximum)
         qa['max_segment_length'] = maximum
-    if any(g.is_empty or not g.is_valid for g in transformed):
+    if shapely.is_empty(transformed).any() or not shapely.is_valid(transformed).all():
         raise BridgeError('EDIT_COLLAPSED_GEOMETRY')
     source = [{**f, 'geometry': mapping(g)} for f, g in zip(source, transformed)]
     qa['attribute_policy'] = 'original source attributes, text and style retained'
     return source
+
+
+def _sample_distances(segments, sources):
+    """Maximum directed distance per pair, including every edge midpoint."""
+    xy, row = shapely.get_coordinates(segments, return_index=True)
+    edge = row[:-1] == row[1:]
+    midpoints = (xy[:-1][edge] + xy[1:][edge]) * 0.5
+    samples = shapely.points(np.concatenate((xy, midpoints)))
+    owners = np.concatenate((row, row[:-1][edge]))
+    distances = np.zeros(len(segments))
+    np.maximum.at(distances, owners, shapely.distance(samples, sources[owners]))
+    return distances
+
+
+def _overlaps_along(segment, source, tol):
+    # Subtract the false easting before constructing a narrow buffer or projecting
+    # an endpoint. Rounding either foot in map coordinates can erase a short edge.
+    origin = shapely.get_coordinates(segment)[0]
+    segment, source = shapely.transform([segment, source], lambda xy: xy - origin)
+    minimum = 0.9 * segment.length
+    if segment.intersection(source.buffer(tol, cap_style='flat')).length < minimum:
+        return False
+    # A perpendicular crossing can fill the buffer, but its projection has no span.
+    xy = shapely.get_coordinates(segment)
+    feet = shapely.get_coordinates(shapely.shortest_line(shapely.points(xy), source))[1::2]
+    return np.hypot(*np.diff(feet, axis=0).T).sum() >= minimum
+
+
+def _check_noded_lengths(lengths, owners, sources, tol):
+    # Self-overlap counts once within a record, but once per owner across records.
+    expected = shapely.length(unary_union(sources[:, None], axis=1))
+    attributed = [[] for _ in sources]
+    for length, matches in zip(lengths, owners):
+        for index in matches:
+            attributed[index].append(length)
+    actual = [math.fsum(row) for row in attributed]
+    for total, target, row in zip(actual, expected, attributed):
+        limit = max(1e-9, tol * (len(row) + 4))
+        if (target > 0 and not row) or not math.isclose(total, target, rel_tol=0, abs_tol=limit):
+            raise BridgeError('NODE_PROVENANCE_LOST')
+    count = sum(map(len, attributed))
+    if not math.isclose(math.fsum(actual), math.fsum(expected), rel_tol=0, abs_tol=max(1e-9, tol * (count + 4))):
+        raise BridgeError('NODE_PROVENANCE_LOST')
+
+
+def _shared_owners(segment, sources, candidates, primary, tol):
+    """Keep genuine shared edges, excluding close parallel or crossing records."""
+    owners = []
+    for index in candidates:
+        if index == primary:
+            owners.append(index)
+            continue
+        shared = sources[primary].intersection(sources[index])
+        if shared.length > 0 and _sample_distances([segment], np.array([shared]))[0] <= tol:
+            owners.append(index)
+    return owners
+
+
+def _recover_owners(segment, tree, coord_scale, tol):
+    # The search may be wide. The overlap test still uses a roundoff-sized strip.
+    radius = max(tol * 16, 1e-8 * coord_scale)
+    nearby = tree.query(segment, predicate='dwithin', distance=radius)
+    sources = tree.geometries
+    errors = _sample_distances([segment] * len(nearby), sources[nearby])
+    aligned = [int(nearby[j]) for j in np.argsort(errors, kind='stable')
+               if errors[j] <= radius and _overlaps_along(segment, sources[nearby[j]], tol * 16)]
+    if not aligned:
+        raise BridgeError('NODE_PROVENANCE_LOST')
+    return _shared_owners(segment, sources, aligned, aligned[0], tol * 16)
+
+
+def _attribute_noded_segments(segments, source_geoms):
+    """Return all source indices per noded edge without snapping any coordinates."""
+    segments = np.asarray(segments, dtype=object)
+    sources = np.asarray(source_geoms, dtype=object)
+    lengths = shapely.length(segments)
+    coord_scale = float(np.max(np.abs(shapely.bounds(sources)), initial=1.0))
+    tol = max(1e-12, 64.0 * math.ulp(coord_scale))
+    tree = STRtree(sources)
+    edge, record = tree.query(segments, predicate='dwithin', distance=tol)
+    exact = shapely.covered_by(segments[edge], sources[record])
+    distances = np.zeros(len(edge))
+    if not exact.all():
+        distances[~exact] = _sample_distances(segments[edge[~exact]], sources[record[~exact]])
+    accepted = exact | (distances <= tol)
+    accepted &= lengths[edge] > 0
+    for pos in np.flatnonzero(accepted & ~exact & (lengths[edge] <= 4 * tol)):
+        accepted[pos] = _overlaps_along(segments[edge[pos]], sources[record[pos]], tol)
+
+    matches = [[] for _ in segments]
+    for i, pos in zip(edge[accepted].tolist(), np.flatnonzero(accepted).tolist()):
+        matches[i].append(pos)
+    owners = []
+    for i, positions in enumerate(matches):
+        if not positions and lengths[i] > 0:
+            owners.append(_recover_owners(segments[i], tree, coord_scale, tol))
+            continue
+        indices = [int(record[p]) for p in positions]
+        if len(indices) > 1 and not exact[positions].all():
+            # Rounded crossings on an overlap can fail covered_by for both owners.
+            best = min(positions, key=lambda p: (not exact[p], distances[p]))
+            indices = _shared_owners(segments[i], sources, indices, record[best], tol)
+        owners.append(indices)
+    _check_noded_lengths(lengths, owners, sources, tol)
+    return owners
+
+
+def _noded_features(segments, owners, records):
+    output = []
+    for segment, indices in zip(segments, owners):
+        if not indices:
+            continue
+        geometry = mapping(segment)
+        for index in indices:
+            original = records[index]
+            output.append({**original, 'id': str(len(output) + 1) + ':' + original['id'],
+                           'geometry': geometry})
+    return output
 
 
 def _trim_dangles(context):
@@ -163,47 +288,50 @@ def _trim_dangles(context):
     geometries = context.geometries
     parameters = context.parameters
     qa = context.qa
-    if set(parameters)!={'max_length'} or type(parameters['max_length']) not in (int,float) or not math.isfinite(parameters['max_length']) or parameters['max_length']<=0:
+    maximum = parameters.get('max_length')
+    if (set(parameters) != {'max_length'} or type(maximum) not in (int, float)
+            or not math.isfinite(maximum) or maximum <= 0):
         raise BridgeError('TRIM_LENGTH: explicit positive maximum in source coordinate units required')
-    roles=[f.get('properties',{}).get('role') for f in source]
-    if any(role not in {'boundary','fault','contour','annotation','protected','dyke'} for role in roles):raise BridgeError('EXPLICIT_LINE_ROLE_REQUIRED')
-    indexes=[i for i,role in enumerate(roles) if role=='boundary']
-    if not indexes or any(g.geom_type not in {'LineString','MultiLineString'} for g in geometries):raise BridgeError('TRIM_LINES_REQUIRED')
-    noded=unary_union([geometries[i] for i in indexes])
-    branches=list(get_parts(line_merge(noded)));degree={}
-    for g in branches:
-        for p in (g.coords[0],g.coords[-1]):degree[p]=degree.get(p,0)+1
-    removed_indexes={i for i,g in enumerate(branches) if g.length<=parameters['max_length'] and (degree[g.coords[0]]==1 or degree[g.coords[-1]]==1)}
-    removed=[branches[i] for i in sorted(removed_indexes)]
-    retained=unary_union([g for i,g in enumerate(branches) if i not in removed_indexes])
-    tree=STRtree([geometries[i] for i in indexes]);output=[]
-    for segment in get_parts(noded):
-        if not retained.covers(segment):continue
-        for local_index in tree.query(segment,predicate='covered_by'):
-            original=source[indexes[local_index]]
-            output.append({**original,'id':str(len(output)+1)+':'+original['id'],'geometry':mapping(segment)})
-    output.extend(f for f,role in zip(source,roles) if role!='boundary')
-    qa.update(noded=True,trimmed_branches=len(removed),trimmed_length=sum(g.length for g in removed),
-        max_length=parameters['max_length'],trim_policy='one pass over complete degree-2-merged leaf branches; no recursive erosion or snapping',
-        preserved_nonboundary_ids=[f['id'] for f,role in zip(source,roles) if role!='boundary'],
+    roles = [f.get('properties', {}).get('role') for f in source]
+    if any(role not in {'boundary', 'fault', 'contour', 'annotation', 'protected', 'dyke'} for role in roles):
+        raise BridgeError('EXPLICIT_LINE_ROLE_REQUIRED')
+    indexes = [i for i, role in enumerate(roles) if role == 'boundary']
+    if not indexes or any(g.geom_type not in {'LineString', 'MultiLineString'} for g in geometries):
+        raise BridgeError('TRIM_LINES_REQUIRED')
+    boundaries = [geometries[i] for i in indexes]
+    noded = unary_union(boundaries)
+    segments = get_parts(noded)
+    owners = _attribute_noded_segments(segments, boundaries)
+    branches = get_parts(line_merge(noded))
+    degree = {}
+    for branch in branches:
+        for p in (branch.coords[0], branch.coords[-1]):
+            degree[p] = degree.get(p, 0) + 1
+    removed = {i for i, g in enumerate(branches) if g.length <= maximum
+               and (degree[g.coords[0]] == 1 or degree[g.coords[-1]] == 1)}
+    if removed:
+        # Check the complete partition before intentionally dropping leaf branches.
+        membership = _attribute_noded_segments(segments, branches)
+        for i, branch_ids in enumerate(membership):
+            if all(j in removed for j in branch_ids):
+                owners[i] = []
+    output = _noded_features(segments, owners, [source[i] for i in indexes])
+    output.extend(f for f, role in zip(source, roles) if role != 'boundary')
+    qa.update(noded=True, trimmed_branches=len(removed), trimmed_length=sum(branches[i].length for i in sorted(removed)),
+        max_length=maximum, trim_policy='one pass over complete degree-2-merged leaf branches; no recursive erosion or snapping',
+        preserved_nonboundary_ids=[f['id'] for f, role in zip(source, roles) if role != 'boundary'],
         attribute_policy='each retained noded segment keeps every covering source record; protected roles remain unchanged')
-    source=output
-    return source
+    return output
 
 
 def _node(context):
-    source = context.source
     geometries = context.geometries
-    qa = context.qa
-    if any(g.geom_type not in {'LineString','MultiLineString'} for g in geometries):raise BridgeError('NODE_LINES_REQUIRED')
-    tree=STRtree(geometries);output=[]
-    for segment in get_parts(unary_union(geometries)):
-        for index in tree.query(segment,predicate='covered_by'):
-            f=source[index]
-            output.append({**f,'id':str(len(output)+1)+':'+f['id'],'geometry':mapping(segment)})
-    qa.update(noded=True,attribute_policy='each segment retains every covering source record; overlaps retain distinct provenance')
-    source=output
-    return source
+    if any(g.geom_type not in {'LineString', 'MultiLineString'} for g in geometries):
+        raise BridgeError('NODE_LINES_REQUIRED')
+    segments = get_parts(unary_union(geometries))
+    owners = _attribute_noded_segments(segments, geometries)
+    context.qa.update(noded=True, attribute_policy='each segment retains every covering source record; overlaps retain distinct provenance')
+    return _noded_features(segments, owners, context.source)
 
 
 def _snap_grid(context):
@@ -215,10 +343,11 @@ def _snap_grid(context):
     grid=parameters.get('grid_size')
     if type(grid) not in (int,float) or not math.isfinite(grid) or grid<=0:raise BridgeError('SNAP_GRID_SIZE')
     if crs and crs.is_geographic:raise BridgeError('PROJECTED_UNITS_REQUIRED')
-    snapped=[set_precision(g,grid_size=grid,mode='valid_output') for g in geometries]
-    if any(g.is_empty or not g.is_valid or g.geom_type!=original.geom_type for g,original in zip(snapped,geometries)):
+    snapped = shapely.set_precision(geometries, grid_size=grid, mode='valid_output')
+    if (shapely.is_empty(snapped).any() or not shapely.is_valid(snapped).all()
+            or not np.array_equal(shapely.get_type_id(snapped), shapely.get_type_id(geometries))):
         raise BridgeError('SNAP_GRID_COLLAPSED_GEOMETRY')
-    qa.update(grid_size=grid,max_hausdorff_distance=max(a.hausdorff_distance(b) for a,b in zip(geometries,snapped)),
+    qa.update(grid_size=grid,max_hausdorff_distance=float(np.max(shapely.hausdorff_distance(geometries, snapped))),
         precision_policy='explicit zero-origin shared lattice in declared source units')
     source=[{**f,'geometry':mapping(g)} for f,g in zip(source,snapped)]
     return source
@@ -269,15 +398,15 @@ def _overlay(context):
     mask = shape(parameters["mask"])
     if mask.is_empty or not mask.is_valid:
         raise BridgeError("INVALID_MASK")
-    operation = "intersection" if operation_id == "overlay.clip" else "difference"
+    results = (shapely.intersection(geometries, mask) if operation_id == "overlay.clip"
+               else shapely.difference(geometries, mask))
     output=[];contacts=[]
     def same_family(result,family):
         if result.is_empty:return []
         if result.geom_type==family:return [result]
         if hasattr(result,'geoms'):return [part for g in result.geoms for part in same_family(g,family)]
         return []
-    for f,g in zip(source,geometries):
-        result = getattr(g,operation)(mask)
+    for f, g, result in zip(source, geometries, results):
         if not result.is_empty:
             parts=same_family(result,g.geom_type.removeprefix('Multi'))
             if parts:output.append({**f,"geometry":mapping(unary_union(parts))})
@@ -299,9 +428,43 @@ def _buffer(context):
     segments = parameters.get("quad_segs",16)
     if type(segments) is not int or not 4 <= segments <= 128:
         raise BridgeError("quad_segs must be 4..128")
-    source=[{**f,"geometry":mapping(g.buffer(distance,quad_segs=segments))} for f,g in zip(source,geometries)]
+    buffered = shapely.buffer(geometries, distance, quad_segs=segments)
+    source = [{**f, "geometry": mapping(g)} for f, g in zip(source, buffered)]
     qa.update({"distance":distance,"quad_segs":segments,"analytic_area_tolerance":"polygonal arc approximation"})
     return source
+
+
+def _min_area_retention(before, after):
+    # Both topology-preserving simplifiers keep component order. Compare each
+    # face separately so a large polygon cannot hide loss of a thin neighbour.
+    if (shapely.get_type_id(before) == shapely.GeometryType.MULTIPOLYGON).any():
+        before, source_ids = shapely.get_parts(before, return_index=True)
+        after, output_ids = shapely.get_parts(after, return_index=True)
+        if not np.array_equal(source_ids, output_ids):
+            return 0.0
+    areas = shapely.area(before)
+    faces = areas > 0
+    return float(np.min(shapely.area(after[faces]) / areas[faces])) if faces.any() else None
+
+
+def _simplification_quality(before, after, parameters, qa):
+    displacement = float(np.max(shapely.hausdorff_distance(before, after)))
+    retention = _min_area_retention(before, after)
+    qa.update(max_hausdorff_distance=displacement, max_hausdorff_displacement=displacement,
+              min_area_retention_ratio=retention)
+    for key in ("max_displacement", "min_area_ratio"):
+        if key not in parameters:
+            continue
+        limit = parameters[key]
+        if type(limit) not in (int, float) or not math.isfinite(limit) or limit < 0:
+            raise BridgeError(f"SIMPLIFY_LIMIT: {key} must be finite and non-negative")
+        if key == "max_displacement" and displacement > limit:
+            raise BridgeError(f"SIMPLIFY_DISPLACEMENT: {displacement} exceeds max_displacement={limit}")
+        if key == "min_area_ratio":
+            if retention is None or limit > 1:
+                raise BridgeError("SIMPLIFY_LIMIT: min_area_ratio requires polygons and a ratio in [0, 1]")
+            if retention < limit:
+                raise BridgeError(f"SIMPLIFY_AREA_LOSS: {retention} below min_area_ratio={limit}")
 
 
 def _simplify(context):
@@ -312,12 +475,56 @@ def _simplify(context):
     tolerance=parameters.get("tolerance")
     if isinstance(tolerance,bool) or not isinstance(tolerance,(int,float)) or not math.isfinite(tolerance) or tolerance<=0:
         raise BridgeError("Finite positive tolerance required")
-    simplified=[g.simplify(tolerance,preserve_topology=True) for g in geometries]
-    if any(g.is_empty or not g.is_valid for g in simplified):
+    polygonal = np.isin(shapely.get_type_id(geometries),
+                        [shapely.GeometryType.POLYGON, shapely.GeometryType.MULTIPOLYGON]).all()
+    # GEOS ignores non-polygonal inputs, including a single GeometryCollection.
+    coverage = bool(polygonal and len(geometries) >= 2 and shapely.coverage_is_valid(geometries))
+    if coverage:
+        try:
+            simplified = shapely.coverage_simplify(geometries, tolerance, simplify_boundary=True)
+        except shapely.errors.GEOSException as exc:
+            raise BridgeError("SIMPLIFICATION_COLLAPSED_GEOMETRY") from exc
+    else:
+        simplified = shapely.simplify(geometries, tolerance, preserve_topology=True)
+    if (len(simplified) != len(geometries) or shapely.is_empty(simplified).any()
+            or not shapely.is_valid(simplified).all()
+            or (coverage and ((shapely.get_dimensions(simplified) != 2).any()
+                              or not shapely.coverage_is_valid(simplified)))):
         raise BridgeError("SIMPLIFICATION_COLLAPSED_GEOMETRY")
-    qa["max_hausdorff_distance"] = max(a.hausdorff_distance(b) for a,b in zip(geometries,simplified))
+    if polygonal:
+        qa["coverage_preserved"] = coverage
+    if coverage:
+        qa["algorithm"] = "geos_coverage_simplify"
+    _simplification_quality(geometries, simplified, parameters, qa)
     source=[{**f,"geometry":mapping(g)} for f,g in zip(source,simplified)]
     return source
+
+
+_AREA_KEYS = {"面积", "AREA", "MPAREA", "SHAPE_AREA"}
+_LENGTH_KEYS = {"周长", "长度", "PERIMETER", "MPPERIMETER", "SHAPE_LEN", "LENGTH", "MPLENGTH"}
+_MEASURES = _AREA_KEYS | _LENGTH_KEYS
+
+
+def refresh_measures(feature):
+    """Compute fields on the final native record, including each exploded line."""
+    properties = feature.get("properties")
+    if not isinstance(properties, dict):
+        return
+    keys = [key for key in properties if isinstance(key, str) and key.upper() in _MEASURES]
+    if not keys:
+        return
+    geometry = shape(feature["geometry"])
+    polygon = geometry.geom_type in {"Polygon", "MultiPolygon"}
+    if not polygon and geometry.geom_type not in {"LineString", "MultiLineString"}:
+        return
+    updated = properties.copy()
+    for key in keys:
+        if key.upper() in _AREA_KEYS and not polygon:
+            continue
+        value = float(geometry.area if key.upper() in _AREA_KEYS else geometry.length)
+        # Never truncate fractional measures to fit an integral input field.
+        updated[key] = int(value) if type(properties[key]) is int and value.is_integer() else value
+    feature["properties"] = updated
 
 
 def _dissolve(context):
@@ -331,9 +538,10 @@ def _dissolve(context):
         grid=parameters['grid_size']
         if type(grid) not in (int,float) or not math.isfinite(grid) or grid<=0:raise BridgeError('SNAP_GRID_SIZE')
         if crs and crs.is_geographic:raise BridgeError('PROJECTED_UNITS_REQUIRED')
-        snapped=[set_precision(g,grid,mode='valid_output') for g in geometries]
-        if any(g.is_empty or not g.is_valid for g in snapped):raise BridgeError('SNAP_GRID_COLLAPSED_GEOMETRY')
-        qa.update(grid_size=grid,max_hausdorff_distance=max(a.hausdorff_distance(b) for a,b in zip(geometries,snapped)))
+        snapped = shapely.set_precision(geometries, grid_size=grid, mode='valid_output')
+        if shapely.is_empty(snapped).any() or not shapely.is_valid(snapped).all():
+            raise BridgeError('SNAP_GRID_COLLAPSED_GEOMETRY')
+        qa.update(grid_size=grid, max_hausdorff_distance=float(np.max(shapely.hausdorff_distance(geometries, snapped))))
         geometries=snapped
     groups={}
     for f,g in zip(source,geometries):
@@ -343,9 +551,10 @@ def _dissolve(context):
         groups.setdefault(key,[]).append((f,g))
     source=[{"type":"Feature","id":f"dissolve-{index}",
              "geometry":mapping(unary_union([g for _,g in group])),
-             "properties":{field:group[0][0]["properties"][field]},
+             "properties":{k: v for k, v in group[0][0]["properties"].items()
+                           if k == field or k.upper() in _MEASURES},
              } for index,group in enumerate(groups.values(),1)]
-    qa["attribute_policy"]="group field retained; other attributes require an explicit aggregation and are omitted"
+    qa["attribute_policy"]="group field retained; derived measures recomputed; other attributes require an explicit aggregation and are omitted"
     return source
 
 
@@ -355,6 +564,10 @@ def _project(context):
     parameters = context.parameters
     qa = context.qa
     crs = context.crs
+    if shapely.has_z(geometries).any() or shapely.has_m(geometries).any():
+        raise BridgeError(_PROJECT_2D_ERROR)
+    if shapely.is_empty(geometries).any():
+        raise BridgeError("INVALID_GEOMETRY: repair explicitly before operation")
     original = explicit_crs(parameters.get("source_crs",{}))
     if original is None or crs is None:
         raise BridgeError("EARTH_CRS_REQUIRED: a local frame has no known datum or earth projection")
@@ -365,8 +578,17 @@ def _project(context):
     same_datum = original.geodetic_crs.equals(crs.geodetic_crs,ignore_axis_order=True)
     if transformer.accuracy<0 and not same_datum and not parameters.get("allow_unknown_accuracy",False):
         raise BridgeError("TRANSFORM_ACCURACY_UNKNOWN: explicit tolerance decision required")
-    source=[{**f,"geometry":mapping(transform(lambda x,y,z=None: transformer.transform(x,y,errcheck=True),g))}
-            for f,g in zip(source,geometries)]
+
+    def project_xy(coords):
+        if not np.isfinite(coords).all():
+            raise BridgeError("INVALID_GEOMETRY: non-finite coordinates")
+        xy = np.column_stack(transformer.transform(coords[:, 0], coords[:, 1], errcheck=True))
+        if not np.isfinite(xy).all():
+            raise BridgeError("INVALID_GEOMETRY: non-finite coordinates")
+        return xy
+
+    projected = shapely.transform(geometries, project_xy)
+    source = [{**f, "geometry": mapping(g)} for f, g in zip(source, projected)]
     qa.update({"coordinates_transformed":True,"always_xy":True,"transform_description":transformer.description,
                "transform_accuracy_m":transformer.accuracy,"same_geodetic_crs":same_datum,
                "source_crs":original.to_wkt(),"ballpark":False})

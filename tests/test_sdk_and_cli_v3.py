@@ -166,9 +166,11 @@ import os, runpy, sys
 class DiagnosticImport:
     def find_spec(self, fullname, path=None, target=None):
         if fullname == 'numpy':
+            print('unexpected-numpy-import', file=sys.stderr, flush=True)
+        if fullname == 'mapgis_agent.server':
+            assert 'numpy' not in sys.modules
             print('diagnostic-python-stdout', flush=True)
             os.write(1, b'diagnostic-fd-one\\n')
-            sys.meta_path.remove(self)
 sys.meta_path.insert(0, DiagnosticImport())
 sys.argv = sys.argv[1:]
 runpy.run_path(sys.argv[0], run_name='__main__')
@@ -186,6 +188,7 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         asyncio.run(check(log))
     stderr = diagnostics.read_text(encoding='utf-8')
     assert 'diagnostic-python-stdout' in stderr and 'diagnostic-fd-one' in stderr
+    assert 'unexpected-numpy-import' not in stderr
 
 
 def test_streamable_http_real_asgi_protocol_and_request_guards(tmp_path):

@@ -18,88 +18,130 @@ import uuid
 
 import psutil
 
-from .core import Bridge, BridgeError, json_text, read_native, sha
-from .native_backend import KINDS, _parameters, _validate, _native_commands, _native_opcode, backend_configuration, native_file_info, prepare_native_operation
+from .core import Bridge
+from .foundation import BridgeError, sha, strict_json_text as json_text
+from .snapshot import read_native
+from . import native_backend as backend
+from .native_runtime.job_guard import owned_process, stop_owned_process
+from .native_runtime.process import (child_failure, is_producer_alive, matching_process, read_checkpoint,
+                                     write_stdin_with_timeout)
 from .desktop import PrivateDesktop
 from .native_paths import NativePathAlias,cleanup_aliases
 
 
 class _NativeBuffer:
+    timeout_seconds = 30.0
+
     def __init__(self, executable: Path, dll: Path, state: dict, folder: Path):
         self.revision = state['revision']
         self.events = queue.Queue()
-        self.error_file = (folder/('native-'+uuid.uuid4().hex+'.stderr')).open('xb')
-        self.resources=ExitStack()
+        self.resources = ExitStack()
+        self.process = self.reader = None
+        self._closed = False
         try:
-            self.path_alias=self.resources.enter_context(NativePathAlias(folder))
-            self.desktop=self.resources.enter_context(PrivateDesktop())
-            self.process = subprocess.Popen([str(executable),'workspace',str(dll),str(self.path_alias.path_for(state['checkpoint'])),
-                str(KINDS[state['native_type']]),str(self.path_alias.path),str(self.revision)],cwd=folder,
-                stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=self.error_file,
-                creationflags=subprocess.CREATE_NO_WINDOW,startupinfo=self.desktop.startupinfo,env=self.desktop.environment)
-        except Exception:
-            self.error_file.close();self.resources.close();raise
-        self.started = psutil.Process(self.process.pid).create_time()
-        self.log = folder/f'native-{self.process.pid}.jsonl'
-        self.reader = threading.Thread(target=self._read,daemon=True)
-        self.reader.start()
-        try:
+            error_path = folder / ('native-' + uuid.uuid4().hex + '.stderr')
+            self.error_file = self.resources.enter_context(error_path.open('xb'))
+            self.path_alias = self.resources.enter_context(NativePathAlias(folder))
+            self.desktop = self.resources.enter_context(PrivateDesktop())
+            args = [str(executable), 'workspace', str(dll), str(self.path_alias.path_for(state['checkpoint'])),
+                    str(backend.KINDS[state['native_type']]), str(self.path_alias.path), str(self.revision)]
+            # Unbuffered pipes let teardown kill the child without blocking on
+            # a BufferedWriter lock held by a timed-out write or flush.
+            self.process = self.resources.enter_context(owned_process(
+                args, popen=subprocess.Popen, error_type=BridgeError, cwd=folder, bufsize=0, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=self.error_file, startupinfo=self.desktop.startupinfo,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0), env=self.desktop.environment))
+            self.started = psutil.Process(self.process.pid).create_time()
+            self.log = folder / f'native-{self.process.pid}.jsonl'
+            self.reader = threading.Thread(target=self._read, name='native-stdout', daemon=True)
+            self.reader.start()
             ready = self._response(None)
-            if (ready.get('event')!='ready' or ready.get('bits')!=32 or ready.get('dep_flags')!=0
-                    or ready.get('pid')!=self.process.pid or ready.get('revision')!=self.revision
-                    or ready.get('desktop')!=self.desktop.name):
+            if (ready.get('event') != 'ready' or ready.get('bits') != 32 or ready.get('dep_flags') != 0
+                    or ready.get('pid') != self.process.pid or ready.get('revision') != self.revision
+                    or ready.get('desktop') != self.desktop.name):
                 raise BridgeError('WORKSPACE_PROTOCOL: invalid native initialization')
             self.active = ready['active']
-        except Exception:
-            self.close()
+        except BaseException:
+            self.close(force=True)
             raise
 
     def _read(self):
-        with self.log.open('ab') as log:
-            for line in self.process.stdout:
-                log.write(line); log.flush()
-                try:self.events.put(json.loads(line))
-                except ValueError:self.events.put({'event':'invalid'})
-        self.events.put({'event':'eof'})
+        try:
+            with self.log.open('ab') as log:
+                for line in self.process.stdout:
+                    log.write(line)
+                    log.flush()
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        event = None
+                    self.events.put(event if isinstance(event, dict) else {'event': 'invalid'})
+        except (OSError, ValueError) as exc:
+            self.events.put({'event': 'invalid', 'reason': str(exc)})
+        finally:
+            self.events.put({'event': 'eof'})
 
-    def _response(self, token):
-        deadline = time.monotonic()+30
-        while time.monotonic()<deadline:
-            try:event = self.events.get(timeout=max(.01,deadline-time.monotonic()))
-            except queue.Empty:break
-            if event.get('event') in ('eof','invalid'):
-                raise BridgeError(f'WORKSPACE_CHILD: native worker ended or sent invalid data; {self.log}')
-            if token is not None and event.get('request')!=token:
-                continue  # A late response is logged; it never causes an edit replay.
-            if event.get('event')=='error':
-                raise BridgeError(f'WORKSPACE_NATIVE_EDIT: native command rejected; {self.log}')
+    def _response(self, token, deadline=None):
+        if deadline is None:
+            deadline = time.monotonic() + self.timeout_seconds
+        while time.monotonic() < deadline:
+            try:
+                event = self.events.get(timeout=max(0, deadline - time.monotonic()))
+            except queue.Empty:
+                break
+            if event.get('event') in ('eof', 'invalid'):
+                if token is None and event['event'] == 'eof':
+                    stderr = Path(self.error_file.name).read_bytes().decode('utf8', errors='replace')
+                    raise BridgeError(f'WORKSPACE_CHILD: {child_failure(stderr)}. Diagnostic {self.error_file.name}')
+                raise BridgeError(f'WORKSPACE_CHILD: native worker ended or sent invalid data. Diagnostic {self.log}')
+            if token is not None and event.get('request') != token:
+                continue  # A late response is logged. It never causes an edit replay.
+            if event.get('event') == 'error':
+                raise BridgeError(f'WORKSPACE_NATIVE_EDIT: native command rejected. Diagnostic {self.log}')
             return event
-        raise BridgeError(f'WORKSPACE_TIMEOUT: reconcile the checkpoint before another edit; {self.log}')
+        raise BridgeError(f'WORKSPACE_TIMEOUT: reconcile the checkpoint before another edit. Diagnostic {self.log}')
 
     def ask(self, operation: str, token: str | None = None, data: str = '') -> dict:
         token = token or uuid.uuid4().hex
-        if self.process.poll() is not None:
+        if self._closed or self.process.poll() is not None:
             raise BridgeError('WORKSPACE_LOST: recover the last complete checkpoint')
-        self.process.stdin.write(f'{token} {self.revision} {operation} {data}\n'.encode('ascii'))
-        self.process.stdin.flush()
-        response = self._response(token)
-        if response.get('pid')!=self.process.pid:
+        deadline = time.monotonic() + self.timeout_seconds
+        payload = f'{token} {self.revision} {operation} {data}\n'.encode('ascii')
+        try:
+            write_stdin_with_timeout(self.process.stdin, payload, deadline - time.monotonic())
+            response = self._response(token, deadline)
+        except TimeoutError as exc:
+            self.close(force=True)
+            raise BridgeError(f'WORKSPACE_TIMEOUT: {exc}. Reconcile the checkpoint before another edit') from exc
+        except (OSError, BridgeError):
+            self.close(force=True)
+            raise
+        if response.get('pid') != self.process.pid:
             raise BridgeError('WORKSPACE_PROTOCOL: PID differs')
         self.revision = response['revision']
         self.active = response['active']
         return response
 
-    def close(self):
-        if self.process.stdin and not self.process.stdin.closed:
-            self.process.stdin.close()  # EOF closes this buffer's native area normally.
-        try:self.process.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            self.process.kill()  # Popen-owned child only.
-            self.process.wait()
-        self.reader.join(timeout=2)
-        self.process.stdout.close()
-        self.error_file.close()
-        self.resources.close()
+    def close(self, *, force=False):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self.process is not None:
+                if force:
+                    stop_owned_process(self.process)
+                else:
+                    self.process.stdin.close()  # Normal EOF releases the native area.
+                    try:
+                        self.process.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        stop_owned_process(self.process)
+        finally:
+            try:
+                self.resources.close()
+            finally:
+                if self.reader is not None and self.reader.ident is not None:
+                    self.reader.join(timeout=2)
 
 
 class NativeWorkspaces:
@@ -164,25 +206,37 @@ class NativeWorkspaces:
         running = buffer is not None and buffer.process.poll() is None
         return {key:state[key] for key in ('id','revision','dirty','active','native_type','checkpoint','checkpoint_sha256')} | {
             'running':running,'native_pid':buffer.process.pid if running else None,
+            'job_guarded': bool(running and state.get('job_guarded')),
+            'job_guard_status': state.get('job_guard_status') if running else None,
             'state':state['state'] if running or state['state']=='CLOSED' else 'LOST',
             'saved_output':state.get('saved_output'),'pending_request':(state.get('pending') or {}).get('id'),
             'scope':'agent-owned native buffer; external editor memory is not changed',
             'replayed':False}
 
-    def _start(self,folder,state,*,persist=True):
-        self._claim(folder,state['id'])
-        executable,dll = backend_configuration(self.bridge.root)
-        buffer = _NativeBuffer(executable,dll,state,folder)
-        if buffer.active != state['active']:
-            buffer.close(); raise BridgeError('WORKSPACE_NATIVE_COUNT')
-        self.buffers[state['id']] = buffer
-        controller = psutil.Process()
-        state.update(state='OPEN',native_pid=buffer.process.pid,native_start=buffer.started,
-            native_desktop=buffer.desktop.name,
-            native_path_alias=str(buffer.path_alias.path),
-            native_executable=str(executable.resolve()),controller_pid=controller.pid,
-            controller_start=controller.create_time())
-        if persist:self._write_state(folder,state)
+    def _start(self, folder, state, *, persist=True):
+        identity = state['id']
+        self._claim(folder, identity)
+        try:
+            executable, dll = backend._execution_configuration(self.bridge.root)
+            with ExitStack() as startup:
+                buffer = _NativeBuffer(executable, dll, state, folder)
+                startup.callback(buffer.close)
+                if buffer.active != state['active']:
+                    raise BridgeError('WORKSPACE_NATIVE_COUNT')
+                controller = psutil.Process()
+                state.update(state='OPEN', native_pid=buffer.process.pid, native_start=buffer.started,
+                             native_desktop=buffer.desktop.name, native_path_alias=str(buffer.path_alias.path),
+                             native_executable=str(executable.resolve()), controller_pid=controller.pid,
+                             controller_start=controller.create_time(), job_guarded=buffer.process.job_guarded,
+                             job_guard_status=buffer.process.job_guard_status)
+                if persist:
+                    self._write_state(folder, state)
+                self.buffers[identity] = buffer
+                startup.pop_all()
+        except BaseException:
+            if persist:
+                self._release(identity)
+            raise
 
     def _stop(self,state):
         buffer = self.buffers.pop(state['id'],None)
@@ -196,22 +250,20 @@ class NativeWorkspaces:
             cleanup_aliases(self._folder(state['id']))
             return
         try:
-            process = psutil.Process(state['native_pid'])
-            if (abs(process.create_time()-state['native_start'])<.001
-                    and Path(process.exe()).resolve()==Path(state['native_executable']).resolve()):
+            process = matching_process(state['native_pid'], state['native_start'], executable=state['native_executable'])
+            if process is not None:
                 process.terminate(); process.wait(timeout=5)
         except psutil.NoSuchProcess:pass
         cleanup_aliases(self._folder(state['id']))
 
     def _validate_checkpoint(self,state,pending):
         candidate = self.bridge.owned_path(pending['candidate'])
-        complete = json.loads(candidate.with_name('native-complete.json').read_text(encoding='utf8'))
-        if (not complete.get('checkpoint_complete') or complete.get('request')!=pending['token']
-                or complete.get('revision')!=state['revision']+1 or complete.get('pid')!=pending['native_pid']
-                or complete.get('bits')!=32 or complete.get('dep_flags')!=0):
-            raise BridgeError('WORKSPACE_INCOMPLETE_CHECKPOINT')
-        blob,comparison = _validate(Path(state['checkpoint']),candidate,pending['operation'],pending['parameters'])
-        reopened = native_file_info(self.bridge.root,str(candidate),sha(blob))
+        try:
+            complete = read_checkpoint(candidate, pending['token'], state['revision'] + 1, pending['native_pid'])
+        except ValueError as exc:
+            raise BridgeError('WORKSPACE_INCOMPLETE_CHECKPOINT') from exc
+        blob,comparison = backend._validate(Path(state['checkpoint']),candidate,pending['operation'],pending['parameters'])
+        reopened = backend.native_file_info(self.bridge.root,str(candidate),sha(blob))
         if reopened['active']!=complete['active']:
             raise BridgeError('WORKSPACE_REOPEN_COUNT')
         return candidate,sha(blob),complete['active'],comparison,reopened
@@ -273,6 +325,78 @@ class NativeWorkspaces:
         state.clear();state.update(next_state)
         return receipt
 
+    def _recover_publication(self, folder, state, pending):
+        """Only a verified publication clears a pending save. Never resubmit the edit."""
+        request = pending['bridge_request']
+        result = self.bridge.status(request)
+        if result['state'] == 'RUNNING':
+            producer = result.get('producer') or {}
+            if not result.get('stage'):
+                return 'pending_reconciliation'
+            stage = self.bridge.destination_path(result['stage'])
+            owner_file = stage / 'producer.json'
+            if not producer and owner_file.is_file():
+                producer = json.loads(owner_file.read_bytes())
+            if is_producer_alive(producer.get('pid'), producer.get('start'), executable=producer.get('executable')):
+                return 'pending_producer_running'
+            if pending['action'] == 'save':
+                # Evidence may have arrived out of order after a controller
+                # crash. Never discard a published file or a partial snapshot
+                # just because there is no native completion record yet.
+                if not any((stage / name).is_file() for name in
+                           ('invoke.json', 'invoke.json.started.json', 'invoke.json.stdout')):
+                    return 'pending_reconciliation'
+                result = backend.reconcile_native_request(self.bridge, request)
+                if result['state'] == 'RUNNING':
+                    return 'pending_reconciliation'
+        if pending['action'] == 'append':
+            self._commit_append(folder, state, pending, self._append_result(pending))
+        else:
+            if result['state'] == 'PREPARED':
+                self.bridge.apply(request)
+            if result['state'] in {'PREPARED', 'APPLIED'}:
+                result = self.bridge.status(request)
+            if (result['state'] != 'APPLIED' or not result.get('output_matches')
+                    or sha(Path(result['output']).read_bytes()) != result['candidate_sha256']):
+                raise BridgeError('WORKSPACE_SAVE_INCOMPLETE')
+            self._commit_save(folder, state, pending, result)
+        return 'reconciled_without_replay'
+
+    def _recover(self, folder, state):
+        self._retire_orphan(state)
+        pending = state.get('pending')
+        resolution = 'last_complete_checkpoint'
+        if pending:
+            try:
+                if pending['action'] == 'edit':
+                    self._commit_edit(folder, state, pending, self._validate_checkpoint(state, pending))
+                    resolution = 'reconciled_without_replay'
+                else:
+                    resolution = self._recover_publication(folder, state, pending)
+                    if state.get('pending'):
+                        return self._public(state) | {'recovery': resolution}
+            except (BridgeError, FileNotFoundError, ValueError) as exc:
+                if pending.get('bridge_request'):
+                    # A producer or publication may have won a race since the
+                    # initial status read. Never convert uncertainty to rollback.
+                    try:
+                        current = self.bridge.status(pending['bridge_request'])
+                    except BridgeError as status_error:
+                        if 'Unknown request_id' not in str(status_error):
+                            raise
+                    else:
+                        if current['state'] == 'RUNNING':
+                            return self._public(state) | {'recovery': 'pending_reconciliation'}
+                        if pending['action'] == 'save' and (current.get('output_exists') or
+                                current['state'] in {'PREPARED', 'APPLIED', 'OUTPUT_CHANGED'}):
+                            raise
+                state['requests'][pending['id']] = {'hash': pending['hash'], 'failure': str(exc)}
+                state.update(pending=None)
+                resolution = 'failed_request_rolled_back_to_checkpoint'
+        if state['id'] not in self.buffers:
+            self._start(folder, state)
+        return self._public(state) | {'recovery': resolution}
+
     def execute(self,action:str,workspace_id:str,parameters:dict,expected_revision:int|None=None,request_id:str|None=None):
         with self.lock:
             if not isinstance(parameters,dict):raise BridgeError('WORKSPACE_PARAMETERS')
@@ -288,7 +412,7 @@ class NativeWorkspaces:
                     result=self._public(state)
                     if state['state']=='CLOSED':self._release(workspace_id)
                     return result
-                backend_configuration(self.bridge.root)
+                backend.backend_configuration(self.bridge.root)
                 folder.mkdir(parents=True,exist_ok=False)
                 self._claim(folder,workspace_id)
                 checkpoint = folder/source.name; checkpoint.write_bytes(before)
@@ -318,28 +442,7 @@ class NativeWorkspaces:
                     raise BridgeError('WORKSPACE_REVISION_CONFLICT')
             if action=='recover':
                 if parameters:raise BridgeError('WORKSPACE_PARAMETERS')
-                self._retire_orphan(state)
-                pending = state.get('pending')
-                resolution = 'last_complete_checkpoint'
-                if pending:
-                    try:
-                        if pending['action']=='edit':
-                            self._commit_edit(folder,state,pending,self._validate_checkpoint(state,pending))
-                        elif pending['action']=='append':
-                            self._commit_append(folder,state,pending,self._append_result(pending))
-                        else:
-                            result = self.bridge.status(pending['bridge_request'])
-                            if result['state']=='PREPARED':result=self.bridge.apply(pending['bridge_request'])
-                            if result['state']!='APPLIED' or not result.get('output_matches',Path(result['output']).exists()):
-                                raise BridgeError('WORKSPACE_SAVE_INCOMPLETE')
-                            self._commit_save(folder,state,pending,result)
-                        resolution = 'reconciled_without_replay'
-                    except (BridgeError,FileNotFoundError,ValueError) as exc:
-                        state['requests'][pending['id']]={'hash':pending['hash'],'failure':str(exc)}
-                        state.update(pending=None)
-                        resolution = 'failed_request_rolled_back_to_checkpoint'
-                if workspace_id not in self.buffers:self._start(folder,state)
-                return self._public(state) | {'recovery':resolution}
+                return self._recover(folder, state)
             if state.get('pending'):raise BridgeError('WORKSPACE_PENDING: recover before another edit')
             if action=='close':
                 if set(parameters)-{'discard'} or ('discard' in parameters and type(parameters['discard']) is not bool):
@@ -371,7 +474,7 @@ class NativeWorkspaces:
                 if set(parameters)!={'operation','parameters'}:raise BridgeError('WORKSPACE_PARAMETERS')
                 operation = parameters['operation']
                 if operation not in ('point.move','point.radius','point.style','point.text','line.replace','line.smooth','line.resize','line.extend_to','arc.replace','arc.smooth','node.move','feature.delete','feature.append'):raise BridgeError('WORKSPACE_EDIT_OPERATION')
-                checked = _parameters(operation,parameters['parameters'],read_native(Path(state['checkpoint']))[1],Path(state['checkpoint']))
+                checked = backend._parameters(operation,parameters['parameters'],read_native(Path(state['checkpoint']))[1],Path(state['checkpoint']))
                 if operation=='feature.append':
                     from .native_append import prepare_native_append
                     pending.update(action='append',operation=operation,parameters=checked,
@@ -386,10 +489,10 @@ class NativeWorkspaces:
                         self._stop(state);state['state']='LOST';self._write_state(folder,state);raise
                 pending.update(operation=operation,parameters=checked,native_pid=buffer.process.pid,
                     candidate=str(folder/pending['token']/Path(state['checkpoint']).name))
-                command = _native_commands(operation, checked, Path(state['checkpoint']))
+                command = backend._native_commands(operation, checked, Path(state['checkpoint']))
                 state['pending']=pending;self._write_state(folder,state)
                 try:
-                    response=buffer.ask(_native_opcode(operation),pending['token'],command)
+                    response=buffer.ask(backend._native_opcode(operation),pending['token'],command)
                     if response['revision']!=state['revision']+1:raise BridgeError('WORKSPACE_NATIVE_REVISION')
                     return self._commit_edit(folder,state,pending,self._validate_checkpoint(state,pending))
                 except Exception:
@@ -397,14 +500,15 @@ class NativeWorkspaces:
             if parameters:raise BridgeError('WORKSPACE_PARAMETERS')
             pending['bridge_request']='workspace-'+sha((workspace_id+'\0'+request_id).encode())[:32]
             state['pending']=pending;self._write_state(folder,state)
-            prepared=prepare_native_operation(self.bridge,'resave',state['checkpoint'],state['checkpoint_sha256'],{},pending['bridge_request'])
+            prepared=backend.prepare_native_operation(self.bridge,'resave',state['checkpoint'],state['checkpoint_sha256'],{},pending['bridge_request'])
             if prepared['state']!='PREPARED' and prepared['state']!='APPLIED':raise BridgeError('WORKSPACE_SAVE_PENDING: recover')
             result=self.bridge.apply(pending['bridge_request'])
             return self._commit_save(folder,state,pending,result)
 
     def close_all(self):
         with self.lock:
-            for identity,buffer in list(self.buffers.items()):
-                try:buffer.close()
-                finally:self.buffers.pop(identity,None)
-            for identity in list(self.leases):self._release(identity)
+            with ExitStack() as cleanup:
+                for identity in list(self.leases):
+                    cleanup.callback(self._release, identity)
+                for identity in list(self.buffers):
+                    cleanup.callback(self.buffers.pop(identity).close)

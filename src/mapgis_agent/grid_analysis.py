@@ -7,12 +7,7 @@ and preserves valid TPI values that collide with GDAL's -9999 output marker.
 from __future__ import annotations
 
 import ctypes as C
-from functools import lru_cache
-import json
-import math
-import os
 from pathlib import Path
-import threading
 from typing import Literal
 
 import cv2
@@ -20,12 +15,14 @@ import numpy as np
 from pydantic import BaseModel,ConfigDict,Field
 import rasterio
 
+from .foundation import BridgeError, file_sha, json_text
 from .artifacts import begin_bundle,finish_bundle,fail_bundle
-from .core import Bridge,BridgeError,json_text,sha
+from .ledger.sqlite_ledger import SQLiteLedger as Bridge
 from .grid_vectors import _grid_sources
-from .native_raster import _raster_sources,_snapshot_raster,_native_mask_profile,raster_info
+from .raster_runtime.gdal_runtime import _gdal, _LOCK
+from .terrain_runtime.terrain_metrics import _linear_scale
+from .raster_runtime.raster_io import _raster_sources,_snapshot_raster,_native_mask_profile,raster_info
 from .native_terrain import read_grid
-from .raster import explicit_crs,file_sha
 
 
 class SurfaceParameters(BaseModel):
@@ -40,45 +37,6 @@ class SurfaceParameters(BaseModel):
     azimuth:float=Field(default=315,ge=0,le=360)
     altitude:float=Field(default=45,gt=0,le=90)
     z_factor:float=Field(default=1,gt=0)
-
-
-_LOCK=threading.Lock()
-_VERTICAL={'metre':1.,'foot':.3048,'us_survey_foot':1200/3937}
-
-
-@lru_cache(maxsize=1)
-def _gdal():
-    if os.name!='nt':raise BridgeError('DEM_RUNTIME_PROFILE: use the supplied Windows Rasterio/GDAL runtime')
-    folder=Path(rasterio.__file__).resolve().parent.parent/'rasterio.libs'
-    candidates=list(folder.glob('gdal-*.dll'))
-    if len(candidates)!=1:raise BridgeError('DEM_RUNTIME_PROFILE: one bundled Rasterio GDAL DLL is required')
-    path=candidates[0]
-    with os.add_dll_directory(str(folder)):library=C.CDLL(str(path))
-    signatures=[('GDALAllRegister',None,[]),('GDALVersionInfo',C.c_char_p,[C.c_char_p]),
-        ('GDALOpenEx',C.c_void_p,[C.c_char_p,C.c_uint,C.c_void_p,C.c_void_p,C.c_void_p]),
-        ('GDALDEMProcessingOptionsNew',C.c_void_p,[C.POINTER(C.c_char_p),C.c_void_p]),
-        ('GDALDEMProcessingOptionsFree',None,[C.c_void_p]),
-        ('GDALDEMProcessing',C.c_void_p,[C.c_char_p,C.c_void_p,C.c_char_p,C.c_char_p,C.c_void_p,C.POINTER(C.c_int)]),
-        ('GDALClose',C.c_int,[C.c_void_p]),('CPLGetLastErrorMsg',C.c_char_p,[])]
-    for name,result,args in signatures:
-        function=getattr(library,name);function.restype=result;function.argtypes=args
-    version=library.GDALVersionInfo(b'RELEASE_NAME').decode('ascii')
-    if version!=rasterio.__gdal_version__:raise BridgeError('DEM_RUNTIME_VERSION_MISMATCH')
-    library.GDALAllRegister()
-    return library,{'version':version,'dll_sha256':file_sha(path),'api':'GDALDEMProcessing'}
-
-
-def _linear_scale(frame,vertical_unit):
-    crs=explicit_crs(frame)
-    if crs is None:
-        horizontal={'metre':1.,'millimetre':.001}.get(frame['unit'])
-        if horizontal is None:raise BridgeError('DEM_KNOWN_LINEAR_UNITS: unknown local units cannot define terrain angles')
-    else:
-        if not crs.is_projected or len(crs.axis_info)<2:raise BridgeError('DEM_PROJECTED_FRAME: reproject angular coordinates to a suitable linear frame first')
-        horizontal=crs.axis_info[0].unit_conversion_factor
-        if not math.isfinite(horizontal) or horizontal<=0 or not math.isclose(horizontal,crs.axis_info[1].unit_conversion_factor,rel_tol=1e-12):
-            raise BridgeError('DEM_AXIS_UNITS: matching known linear XY units required')
-    return crs,horizontal/_VERTICAL[vertical_unit]
 
 
 def _options(parameters,scale):

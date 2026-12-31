@@ -1,10 +1,12 @@
 """Read-only domestic geographic sheet index, composed with existing map frames."""
 from __future__ import annotations
 import math
+import re
 from shapely.geometry import shape,box
 from shapely import get_num_coordinates
-from .core import BridgeError
-from .raster import explicit_crs,crs_metadata
+from .foundation import BridgeError
+from .io.crs_sidecar import explicit_crs
+from .raster import crs_metadata
 from ._vendor import ovobj_grids as grid
 
 CAPACITY=5000
@@ -12,9 +14,16 @@ SCALES={'1m':1000000,'500k':500000,'250k':250000,'100k':100000,'50k':50000,'25k'
 
 
 def _sheet(code):
-    try:data=grid.sheet_code_to_bbox(code)
+    # GB/T 13989-2012, Fig. 5: number the nine 2k children NW to SE.
+    alternative = re.fullmatch(r"([A-N][0-9]{2})H([0-9]{3})([0-9]{3})-([1-9])", code) if isinstance(code, str) else None
+    canonical = code
+    if alternative:
+        prefix, row, column, index = alternative.groups()
+        dy, dx = divmod(int(index) - 1, 3)
+        canonical = f"{prefix}I{3 * int(row) - 2 + dy:03d}{3 * int(column) - 2 + dx:03d}"
+    try:data=grid.sheet_code_to_bbox(canonical)
     except (TypeError,ValueError) as error:raise BridgeError('SHEET_CODE: domestic canonical letter/zone, scale and row/column required') from error
-    return {'code':data['code'],'scale':data['scale'],'map_scale':SCALES[data['scale']],
+    return {'code':code if alternative else data['code'],'scale':data['scale'],'map_scale':SCALES[data['scale']],
         'geographic_bounds':[data['lon_min'],data['lat_min'],data['lon_max'],data['lat_max']]}
 
 

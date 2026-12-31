@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Literal
 import numpy as np
 from pydantic import BaseModel,ConfigDict,Field,model_validator,ValidationError
-from .core import BridgeError
+from .foundation import BridgeError
 
 class NativeCameraPose(BaseModel):
     model_config=ConfigDict(extra='forbid',strict=True,allow_inf_nan=False)

@@ -1,5 +1,6 @@
 """Physical page elements use the same centred aspect fit as native plotting."""
 from pathlib import Path
+import numpy as np
 import pytest
 from mapgis_agent.core import Bridge,BridgeError,read_native,native_ids,annotation_text
 from mapgis_agent.cartography import prepare_map_frame
@@ -14,7 +15,7 @@ def test_page_north_arrow_has_requested_paper_length_with_centred_letterboxing(t
     params={'view':view,'anchor_mm':[150,125],'element_id':'north','length_mm':20,'angle_degrees':0,'direction_kind':'declared'}
     prepare_map_frame(b,'page.north_arrow',params,template('north.wl'),'north');out=b.apply('north')
     _,r,_=read_native(Path(out['output']));assert len(r.geom)==3
-    assert list(r.geom[0].coords)==pytest.approx([(400,350),(400,390)])
+    assert np.array(r.geom[0].coords)==pytest.approx(np.array([(400,350),(400,390)]))
     assert r.data['element_id'].tolist()==['north']*3
     prepare_map_frame(b,'page.north_label',params|{'font_mm':3},template('north.wt'),'north-label');text=b.apply('north-label')
     blob,p,s=read_native(Path(text['output']));assert annotation_text(blob,s,1)=='N'
@@ -27,7 +28,7 @@ def test_page_scale_bar_and_labels_have_declared_ground_distance_and_physical_ti
     prepare_map_frame(b,'page.scale_bar',params,template('scale.wl'),'scale');out=b.apply('scale')
     _,r,_=read_native(Path(out['output']));assert len(r.geom)==6
     assert r.geom[0].length==pytest.approx(2000)
-    assert list(r.geom[0].coords)==pytest.approx([(400,400),(2400,400)])
+    assert np.array(r.geom[0].coords)==pytest.approx(np.array([(400,400),(2400,400)]))
     assert r.geom[1].length==pytest.approx(40)
     prepare_map_frame(b,'page.scale_labels',params,template('scale.wt'),'labels');labels=b.apply('labels')
     blob,p,s=read_native(Path(labels['output']));assert [annotation_text(blob,s,i) for i in native_ids(p)]==['0','0.25','0.5','0.75','1 km']

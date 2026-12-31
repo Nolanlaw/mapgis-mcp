@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import csv
 import math
-from pathlib import Path
 from typing import Literal
 
 import numpy as np
@@ -11,8 +10,8 @@ from openpyxl import Workbook,load_workbook
 from openpyxl.cell import WriteOnlyCell
 from pydantic import BaseModel,ConfigDict,Field,StrictFloat,StrictInt
 
+from .foundation import BridgeError, json_text
 from .artifacts import begin_bundle,finish_bundle,fail_bundle
-from .core import BridgeError,json_text
 from .tables import read_table
 from .geochemistry_grouped import GroupedParameters,grouped_estimate
 
@@ -124,14 +123,15 @@ def _write_workbook(file,sheets):
     finally:check.close()
 
 
-def prepare_statistics(bridge,file,expected_sha256,parameters,request_id):
-    p=parameters if isinstance(parameters,BackgroundParameters) else BackgroundParameters.model_validate(parameters)
+def _validate_method(p):
     if (p.method in {'iterative_sigma','grouped'} and (p.screen_sigma is None or p.threshold_sigma is None or p.mad_scale is not None or p.quantile is not None)
         or p.method=='median_mad' and (p.mad_scale is None or p.threshold_sigma is None or p.screen_sigma is not None or p.quantile is not None)
         or p.method=='quantile' and (p.quantile is None or any(v is not None for v in (p.screen_sigma,p.threshold_sigma,p.mad_scale)))):
         raise BridgeError('GEOCHEM_METHOD_PARAMETERS: supply only explicit parameters of the chosen method')
     if (p.method=='grouped')!=(p.grouped is not None):raise BridgeError('GEOCHEM_METHOD_PARAMETERS: grouped settings require method=grouped')
-    path,table=read_table(file,expected_sha256,p.sheet);columns=table['columns'];rows=table['rows'];physical=table['worksheet_rows']
+
+
+def _validate_table(path, table, columns, rows, p):
     if (len(set(p.elements))!=len(p.elements) or len(set(p.domain_fields))!=len(p.domain_fields)
         or not set([p.id_field,*p.elements,*p.domain_fields])<=set(columns)
         or p.id_field in p.elements or set(p.elements)&set(p.domain_fields)):
@@ -149,6 +149,10 @@ def prepare_statistics(bridge,file,expected_sha256,parameters,request_id):
     if (any(value is None or type(value) not in (str,int,float) or isinstance(value,str) and not value.strip() for value in ids)
         or len({json_text(value) for value in ids})!=len(ids)):
         raise BridgeError('GEOCHEM_SAMPLE_ID: unique nonempty literal sample keys required')
+    return ids
+
+
+def _domain_groups(rows, columns, p):
     groups={};row_domains={}
     for index,row in enumerate(rows):
         domain=[row[columns.index(field)] for field in p.domain_fields]
@@ -159,6 +163,10 @@ def prepare_statistics(bridge,file,expected_sha256,parameters,request_id):
             groups[key]={'id':f'D{len(groups)+1:04d}','values':dict(zip(p.domain_fields,domain)),'indices':[]}
         groups[key]['indices'].append(index)
         row_domains[index]=groups[key]['id']
+    return groups, row_domains
+
+
+def _estimate_domains(groups, rows, columns, physical, ids, p):
     results=[];samples=[];classifications={};round_table=[];removed_table=[];histogram_table=[]
     for group in groups.values():
         indices=group['indices'];source_rows=[physical[i] for i in indices]
@@ -187,6 +195,16 @@ def prepare_statistics(bridge,file,expected_sha256,parameters,request_id):
                 keep=local in retained
                 samples.append([physical[index],ids[index],group['id'],element,p.units[element],raw[local],value,keep,code])
                 classifications[index,element_index]=[code,keep,result['upper_threshold_native'],result['lower_threshold_native']]
+    return results, samples, classifications, round_table, removed_table, histogram_table
+
+
+def prepare_statistics(bridge,file,expected_sha256,parameters,request_id):
+    p=parameters if isinstance(parameters,BackgroundParameters) else BackgroundParameters.model_validate(parameters)
+    _validate_method(p)
+    path,table=read_table(file,expected_sha256,p.sheet);columns=table['columns'];rows=table['rows'];physical=table['worksheet_rows']
+    ids = _validate_table(path, table, columns, rows, p)
+    groups, row_domains = _domain_groups(rows, columns, p)
+    results, samples, classifications, round_table, removed_table, histogram_table = _estimate_domains(groups, rows, columns, physical, ids, p)
     serialized=p.model_dump(exclude={'grouped'} if p.grouped is None else set())
     payload={'operation':'geochemistry.background-statistics','file':str(path),'expected_sha256':expected_sha256,
         'parameters':serialized,'statistics_protocol':2 if p.grouped is not None else 1}

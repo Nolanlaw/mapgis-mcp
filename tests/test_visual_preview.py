@@ -76,3 +76,18 @@ def test_numpy_fallback_preserves_polygon_hole(tmp_path, monkeypatch):
     raster = _read_png(result['path'])
     assert np.count_nonzero(np.all(raster == visual_preview.FILLS[0], axis=2)) > 2000
     assert tuple(raster[223, 272]) == (255, 255, 251)
+
+
+def test_scale_bar_uses_metres_for_cgcs2000_layers(tmp_path, monkeypatch):
+    from pyproj import CRS
+    from mapgis_agent import visual_preview
+    from mapgis_agent.crs_contract import write_crs_sidecar
+    layer = write_layer(tmp_path, 'units.wp', [box(520000, 2790000, 528000, 2795600)])
+    write_crs_sidecar(layer, CRS('EPSG:4549'))
+    drawn = []
+    original = visual_preview._text
+    monkeypatch.setattr(visual_preview, '_text',
+                        lambda image, value, *args, **kw: (drawn.append(value), original(image, value, *args, **kw)))
+    render_overview([layer], tmp_path / 'units.png', width_px=820, height_px=620)
+    assert any(text in ('500 m', '1 km', '2 km') for text in drawn), drawn
+    assert not any('map units' in text for text in drawn)

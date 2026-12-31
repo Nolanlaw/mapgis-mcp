@@ -12,8 +12,7 @@ from typing import Literal
 from pydantic import BaseModel,ConfigDict,Field
 
 from .artifacts import _check_source
-from .core import BridgeError
-from .raster import file_sha
+from .foundation import BridgeError, file_sha
 
 
 class DatabaseSource(BaseModel):

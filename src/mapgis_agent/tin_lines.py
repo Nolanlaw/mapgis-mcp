@@ -3,7 +3,9 @@ from __future__ import annotations
 import math
 from types import SimpleNamespace
 from pydantic import ConfigDict,Field
-from .core import BridgeError,read_native,native_ids
+from .foundation import BridgeError
+from .io.native import native_ids
+from .snapshot import read_native
 from .scene_lines import LineOverlayInput,line_profile
 from .tin_profile import _section
 

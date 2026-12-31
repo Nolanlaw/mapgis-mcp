@@ -5,8 +5,7 @@ import json
 from pathlib import Path
 import struct
 
-from .core import BridgeError
-from .raster import file_sha
+from .foundation import BridgeError, file_sha
 
 PROFILE_PATH = Path(__file__).with_name('data') / 'com67-profile.json'
 

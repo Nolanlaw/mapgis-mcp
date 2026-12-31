@@ -14,12 +14,15 @@ from shapely import STRtree,get_num_coordinates,normalize,union_all
 from shapely.geometry import mapping
 from shapely.ops import polygonize
 
+from .foundation import BridgeError, json_text
+from .geochem.combination import SampleValues, _finite, face_indices
+from .io.crs_sidecar import explicit_crs
 from .artifacts import begin_bundle,finish_bundle,fail_bundle
 from .attributes import prepare_attribute_schema
-from .core import Bridge,BridgeError,json_text,read_native,scalar
+from .core import Bridge
+from .snapshot import read_native
 from .creation import prepare_creation
 from .geochemistry_statistics import _write_workbook
-from .raster import explicit_crs,file_sha
 from .spatial import _frame,_source
 from .spatial_summary import SpatialSource,prepare_spatial_summary
 
@@ -73,25 +76,7 @@ def _regions(unions,p):
     return sorted(result,key=lambda row:(*row[0].bounds,tuple(row[1]),normalize(row[0]).wkb_hex))
 
 
-def _finite(value):
-    if not math.isfinite(value):raise BridgeError('COMBINATION_NUMERIC_RANGE')
-    return float(value)
-
-
-def _strength(values,elements,members,rule):
-    if not values:return None
-    weights=[elements[i].weight for i in members]
-    try:
-        if rule=='weighted_mean_member_ratio':
-            peak=max(weights);weights=[w/peak for w in weights];total=math.fsum(weights)
-            result=math.fsum(v*(w/total) for v,w in zip(values,weights))
-        elif rule=='weighted_sum_member_ratio':result=math.fsum(v*w for v,w in zip(values,weights))
-        else:result=max(v*w for v,w in zip(values,weights))
-    except (ValueError,OverflowError) as exc:raise BridgeError('COMBINATION_NUMERIC_RANGE') from exc
-    return _finite(result)
-
-
-def prepare_combination(bridge,samples,elements,parameters,template,request_id):
+def _validate_request(samples, elements, parameters, template):
     samples=SpatialSource.model_validate(samples).model_dump()
     p=parameters if isinstance(parameters,CombinationParameters) else CombinationParameters.model_validate(parameters)
     elements=[e if isinstance(e,ElementAnomaly) else ElementAnomaly.model_validate(e) for e in elements]
@@ -108,17 +93,20 @@ def prepare_combination(bridge,samples,elements,parameters,template,request_id):
         or not math.isfinite(scale) or scale<=0):raise BridgeError('COMBINATION_TEMPLATE')
     all_refs=[samples,*[e.regions.model_dump() for e in elements]]
     if sum(Path(ref['file']).stat().st_size for ref in all_refs)>1024**3:raise BridgeError('COMBINATION_LIMIT: source bytes exceed1GiB; split the inputs')
+    return samples, elements, p, name, all_refs
+
+
+def _read_samples(samples, elements, p, template):
     sample_file,reader,sample_ids,points=_source(samples)
     if reader.shapeType!='POINT' or not 1<=len(points)<=200000 or len(points)*len(elements)>500000:
         raise BridgeError('COMBINATION_LIMIT: nonempty WT anchors, at most200000samples and500000selected sample-element values')
     if p.sample_id_field is not None and p.sample_id_field not in reader.data.columns:raise BridgeError('COMBINATION_FIELD: sample ID field missing')
     _frame(reader,reader,template['crs']);factor=_factor(template['crs'])
-    columns=[e.value_field for e in elements]
-    if any(field not in reader.data.columns for field in columns):raise BridgeError('COMBINATION_FIELD: measurement field missing')
-    if any(str(field).startswith('__CM') for field in reader.data.columns):raise BridgeError('COMBINATION_FIELD: __CM prefix belongs to derived flags')
-    values=[[scalar(reader.data.iloc[i][field]) for field in columns] for i in range(len(points))]
-    if any(type(v) not in (int,float) or not math.isfinite(v) or v<0 for row in values for v in row):
-        raise BridgeError('COMBINATION_MEASUREMENTS: finite nonnegative exact values required; resolve censored/missing/sentinel results explicitly, never substitute zero')
+    values = SampleValues.read(reader.data, sample_ids, points, elements, p)
+    return sample_file, reader, values, factor
+
+
+def _overlay_regions(elements, reader, template, p):
     unions=[];source_records=[];vertices=0
     for e in elements:
         file,r,ids,geometries=_source(e.regions.model_dump());_frame(reader,r,template['crs'])
@@ -140,6 +128,97 @@ def prepare_combination(bridge,samples,elements,parameters,template,request_id):
             relation_rows.extend([number,elements[i].name,identity] for identity in owners)
             if len(relation_rows)>p.max_pairs:raise BridgeError('COMBINATION_LIMIT: source region relationships exceed max_pairs')
         relations.append(relation)
+    return faces, relations, relation_rows
+
+
+def _summarize(encoder, template, faces, factor, p, elements, sample_file, samples, reader, values):
+    base=[]
+    for number,(geometry,members) in enumerate(faces,1):
+        area=_finite(geometry.area*factor**2)
+        base.append({'type':'Feature','id':str(number),'geometry':mapping(geometry),'properties':{
+            'C_ID':number,'DOMAIN':p.domain_id,'SUPPORT':len(members),'MEMBERS':';'.join(elements[i].name for i in members),
+            'AREA_M2':area,'AREA_KM2':area/1e6}})
+    prepare_creation(encoder,{'type':'FeatureCollection','features':base},template,'geometry');geometry=encoder.apply('geometry')
+    inputs=encoder.root/'work/input';inputs.mkdir(parents=True);copy=inputs/'samples.wt';shutil.copyfile(sample_file,copy)
+    fields=[{'name':str(c),'source':str(c)} for c in reader.data.columns]
+    fields.extend({'name':f'__CM{i:02d}','type':'int','default':0} for i in range(1,len(elements)+1))
+    updates = values.flags(elements, p.comparison)
+    prepare_attribute_schema(encoder,str(copy),samples['expected_sha256'],fields,'sample-flags',attribute_updates=updates)
+    flagged=encoder.apply('sample-flags')
+    summary=[{'name':'N_SAMPLES','operation':'count'}]
+    for i,e in enumerate(elements,1):
+        for suffix,operation in [('MEAN','mean'),('MIN','min'),('MAX','max'),('SD','stddev')]:
+            summary.append({'name':f'E{i:02d}_{suffix}','operation':operation,'field':e.value_field,'empty_value':p.undefined_numeric_value})
+        summary.append({'name':f'E{i:02d}_ABOVE','operation':'sum','field':f'__CM{i:02d}','empty_value':0.})
+    prepare_spatial_summary(encoder,{'file':geometry['output'],'expected_sha256':geometry['candidate_sha256']},
+        {'file':flagged['output'],'expected_sha256':flagged['candidate_sha256']},
+        {'predicate':'contains' if p.boundary=='strict_interior' else 'covers','match_policy':'unique' if p.boundary=='unique_inclusive' else 'all',
+            'crs':template['crs'],'nulls':'error','columns':summary,'max_pairs':p.max_pairs},'summary')
+    summarized=encoder.apply('summary');stats_reader=read_native(Path(summarized['output']))[1]
+    mapping_file=Path(summarized['output']).with_name(template['name']+'.spatial.json')
+    spatial=json.loads(mapping_file.read_text(encoding='utf8'));matches=spatial['matches']
+    return summarized, stats_reader, matches
+
+
+def _publish_indices(encoder, summarized, stats_reader, elements, p, out_updates, target, faces):
+    fields=[{'name':str(c),'source':str(c)} for c in stats_reader.data.columns]
+    derived=['STRENGTH',*[f'E{i:02d}_{s}' for i in range(1,len(elements)+1) for s in ('RATIO','SCALE','RNAP')]]
+    fields.extend({'name':c,'type':'double','default':p.undefined_numeric_value} for c in derived)
+    prepare_attribute_schema(encoder,summarized['output'],summarized['candidate_sha256'],fields,'indices',attribute_updates=out_updates)
+    final=encoder.apply('indices');shutil.copyfile(final['output'],target)
+    checked=read_native(target)[1]
+    if len(checked.geom)!=len(faces) or any(not g.equals(face[0]) for g,face in zip(checked.geom,faces)):
+        raise BridgeError('COMBINATION_GEOMETRY_READBACK')
+
+
+def _publish_centres(encoder, centres, folder, name, template):
+    centre_name=Path(name).stem+'-centres.wt'
+    centre_features=[{'type':'Feature','id':str(i),'geometry':{'type':'Point','coordinates':[row[4],row[5]]},
+        'properties':{'C_ID':row[0],'ELEMENT':row[1],'SOURCE_ID':row[2],'VALUE':row[3]},
+        'style':{'point_type':2,'radius_mm':1.,'filled':1,'color':1,'border_color':1,'pen_width':.2}}
+        for i,row in enumerate(centres,1)]
+    prepare_creation(encoder,{'type':'FeatureCollection','features':centre_features},
+        {'name':centre_name,'crs':template['crs'],'map_scale':template['map_scale']},'centres')
+    created=encoder.apply('centres');shutil.copyfile(created['output'],folder/centre_name)
+    return centre_name
+
+
+def _membership(faces, matches, sample_ids, points):
+    sample_owners={rid:[] for rid in sample_ids}
+    for match in matches:
+        for rid in match['right_record_ids']:sample_owners[rid].append(match['left_record_id'])
+    boundary=[]
+    if faces:
+        boundaries=STRtree([g.boundary for g,_ in faces])
+        boundary=[rid for rid,point in zip(sample_ids,points) if len(boundaries.query(point,predicate='intersects'))]
+    return sample_owners, boundary
+
+
+def _write_tables(folder, values, features, elements, relation_rows, report, centres):
+    input_rows = values.input_rows()
+    columns = values.columns
+    feature_columns=['component_id','members','area_m2','area_km2','sample_count','strength','status']
+    feature_rows=[[f['id'],';'.join(f['members']),f['area_m2'],f['area_km2'],f['sample_count'],f['strength'],f['status']] for f in features]
+    element_columns=['component_id','element','member','unit','threshold','background','weight','mean','minimum','maximum','sample_sd','above_threshold','ratio_to_threshold','scale_threshold_km2','rnap_km2']
+    element_rows=[[f['id'],e.name,e.name in f['members'],*[f['elements'][e.name][c] for c in element_columns[3:]]] for f in features for e in elements]
+    match_rows=[[f['id'],rid] for f in features for rid in f['sample_record_ids']]
+    sheets={'InputSamples':[['physical_record_id','declared_sample_id','X','Y',*columns],*input_rows],
+        'Features':[feature_columns,*feature_rows],'Elements':[element_columns,*element_rows],
+        'SampleMembership':[['component_id','physical_record_id'],*match_rows],
+        'RegionLineage':[['component_id','element','source_physical_record_id'],*relation_rows]}
+    if 'concentration_centres' in report:sheets['ConcentrationCentres']=[report['concentration_centres']['columns'],*centres]
+    _write_workbook(folder/'analysis.xlsx',sheets)
+    for file,header,rows in [('features.csv',feature_columns,feature_rows),('elements.csv',element_columns,element_rows)]:
+        with (folder/file).open('w',encoding='utf-8-sig',newline='') as stream:
+            writer=csv.writer(stream);writer.writerow(header)
+            writer.writerows([[json_text(v) if isinstance(v,str) and v.lstrip().startswith(('=','+','-','@')) else v for v in row] for row in rows])
+    (folder/'analysis.json').write_text(json_text(report),encoding='utf8')
+
+
+def prepare_combination(bridge,samples,elements,parameters,template,request_id):
+    samples, elements, p, name, all_refs = _validate_request(samples, elements, parameters, template)
+    sample_file, reader, values, factor = _read_samples(samples, elements, p, template)
+    faces, relations, relation_rows = _overlay_regions(elements, reader, template, p)
     sources=list({str(Path(ref['file']).resolve()):{'file':str(Path(ref['file']).resolve()),'sha256':ref['expected_sha256']} for ref in all_refs}.values())
     parameter_data=p.model_dump(mode='json')
     if p.concentration_centres is None:parameter_data.pop('concentration_centres')
@@ -149,93 +228,22 @@ def prepare_combination(bridge,samples,elements,parameters,template,request_id):
     stage,receipt,new=begin_bundle(bridge,payload,request_id,sources,primary)
     if not new:return receipt
     try:
-        folder=stage/'files';folder.mkdir();encoder=Bridge(stage/'encoder');features=[];matches=[];stats_reader=None;centres=[]
-        sample_indices={rid:i for i,rid in enumerate(sample_ids)}
+        folder = stage / 'files'
+        folder.mkdir()
+        features, matches, centres = [], [], []
         if faces:
-            base=[]
-            for number,(geometry,members) in enumerate(faces,1):
-                area=_finite(geometry.area*factor**2)
-                base.append({'type':'Feature','id':str(number),'geometry':mapping(geometry),'properties':{
-                    'C_ID':number,'DOMAIN':p.domain_id,'SUPPORT':len(members),'MEMBERS':';'.join(elements[i].name for i in members),
-                    'AREA_M2':area,'AREA_KM2':area/1e6}})
-            prepare_creation(encoder,{'type':'FeatureCollection','features':base},template,'geometry');geometry=encoder.apply('geometry')
-            inputs=encoder.root/'work/input';inputs.mkdir(parents=True);copy=inputs/'samples.wt';shutil.copyfile(sample_file,copy)
-            fields=[{'name':str(c),'source':str(c)} for c in reader.data.columns]
-            fields.extend({'name':f'__CM{i:02d}','type':'int','default':0} for i in range(1,len(elements)+1))
-            updates={str(rid):{f'__CM{j:02d}':int(value>=e.threshold if p.comparison=='ge' else value>e.threshold)
-                for j,(value,e) in enumerate(zip(row,elements),1)} for rid,row in zip(sample_ids,values)}
-            prepare_attribute_schema(encoder,str(copy),samples['expected_sha256'],fields,'sample-flags',attribute_updates=updates)
-            flagged=encoder.apply('sample-flags')
-            summary=[{'name':'N_SAMPLES','operation':'count'}]
-            for i,e in enumerate(elements,1):
-                for suffix,operation in [('MEAN','mean'),('MIN','min'),('MAX','max'),('SD','stddev')]:
-                    summary.append({'name':f'E{i:02d}_{suffix}','operation':operation,'field':e.value_field,'empty_value':p.undefined_numeric_value})
-                summary.append({'name':f'E{i:02d}_ABOVE','operation':'sum','field':f'__CM{i:02d}','empty_value':0.})
-            prepare_spatial_summary(encoder,{'file':geometry['output'],'expected_sha256':geometry['candidate_sha256']},
-                {'file':flagged['output'],'expected_sha256':flagged['candidate_sha256']},
-                {'predicate':'contains' if p.boundary=='strict_interior' else 'covers','match_policy':'unique' if p.boundary=='unique_inclusive' else 'all',
-                    'crs':template['crs'],'nulls':'error','columns':summary,'max_pairs':p.max_pairs},'summary')
-            summarized=encoder.apply('summary');stats_reader=read_native(Path(summarized['output']))[1]
-            mapping_file=Path(summarized['output']).with_name(name+'.spatial.json')
-            spatial=json.loads(mapping_file.read_text(encoding='utf8'));matches=spatial['matches']
-            fields=[{'name':str(c),'source':str(c)} for c in stats_reader.data.columns]
-            derived=['STRENGTH',*[f'E{i:02d}_{s}' for i in range(1,len(elements)+1) for s in ('RATIO','SCALE','RNAP')]]
-            fields.extend({'name':c,'type':'double','default':p.undefined_numeric_value} for c in derived)
-            out_updates={}
-            for index,((polygon,members),relation) in enumerate(zip(faces,relations)):
-                number=index+1;n=int(stats_reader.data['N_SAMPLES'].iloc[index]);area=_finite(polygon.area*factor**2);km2=area/1e6
-                row={'id':number,'members':[elements[i].name for i in members],'source_records':relation,'area_m2':area,'area_km2':km2,
-                    'sample_count':n,'sample_record_ids':matches[index]['right_record_ids'],'elements':{},'strength':None,
-                    'status':'NO_SAMPLES' if n==0 else 'ONE_SAMPLE' if n==1 else 'REPORTED'}
-                native={}
-                for i,e in enumerate(elements,1):
-                    prefix=f'E{i:02d}_';mean=float(stats_reader.data[prefix+'MEAN'].iloc[index]) if n else None
-                    ratio=_finite(mean/e.threshold) if mean is not None else None
-                    scale_value=_finite(ratio*km2) if ratio is not None else None
-                    rnap=_finite(((mean-e.background)/e.background)*km2) if mean is not None and e.background is not None else None
-                    row['elements'][e.name]={'unit':e.unit,'threshold':e.threshold,'background':e.background,'weight':e.weight,
-                        'mean':mean,'minimum':float(stats_reader.data[prefix+'MIN'].iloc[index]) if n else None,
-                        'maximum':float(stats_reader.data[prefix+'MAX'].iloc[index]) if n else None,
-                        'sample_sd':float(stats_reader.data[prefix+'SD'].iloc[index]) if n>1 else None,
-                        'above_threshold':int(stats_reader.data[prefix+'ABOVE'].iloc[index]),
-                        'ratio_to_threshold':ratio,'scale_threshold_km2':scale_value,'rnap_km2':rnap}
-                    if p.concentration_centres and i-1 in members:
-                        highest=row['elements'][e.name]['maximum']
-                        maxima=[rid for rid in row['sample_record_ids'] if values[sample_indices[rid]][i-1]==highest] if n else []
-                        row['elements'][e.name]['maximum_sample_record_ids']=maxima
-                        if len(centres)+len(maxima)>p.max_pairs:raise BridgeError('COMBINATION_LIMIT: concentration centre rows exceed max_pairs')
-                        for rid in maxima:
-                            anchor=points[sample_indices[rid]]
-                            centres.append([number,e.name,rid,highest,anchor.x,anchor.y])
-                    native.update({prefix+'RATIO':ratio,prefix+'SCALE':scale_value,prefix+'RNAP':rnap})
-                ratios=[row['elements'][elements[i].name]['ratio_to_threshold'] for i in members] if n else []
-                row['strength']=_strength(ratios,elements,members,p.strength_rule);native['STRENGTH']=row['strength']
-                if any(v is not None and v==p.undefined_numeric_value for v in native.values()):raise BridgeError('COMBINATION_UNDEFINED_COLLISION: choose another negative undefined_numeric_value')
-                out_updates[str(number)]={k:p.undefined_numeric_value if v is None else v for k,v in native.items()};features.append(row)
-            prepare_attribute_schema(encoder,summarized['output'],summarized['candidate_sha256'],fields,'indices',attribute_updates=out_updates)
-            final=encoder.apply('indices');target=folder/name;shutil.copyfile(final['output'],target)
-            checked=read_native(target)[1]
-            if len(checked.geom)!=len(faces) or any(not g.equals(face[0]) for g,face in zip(checked.geom,faces)):
-                raise BridgeError('COMBINATION_GEOMETRY_READBACK')
-        if centres:
-            centre_name=Path(name).stem+'-centres.wt'
-            centre_features=[{'type':'Feature','id':str(i),'geometry':{'type':'Point','coordinates':[row[4],row[5]]},
-                'properties':{'C_ID':row[0],'ELEMENT':row[1],'SOURCE_ID':row[2],'VALUE':row[3]},
-                'style':{'point_type':2,'radius_mm':1.,'filled':1,'color':1,'border_color':1,'pen_width':.2}}
-                for i,row in enumerate(centres,1)]
-            prepare_creation(encoder,{'type':'FeatureCollection','features':centre_features},
-                {'name':centre_name,'crs':template['crs'],'map_scale':template['map_scale']},'centres')
-            created=encoder.apply('centres');shutil.copyfile(created['output'],folder/centre_name)
-        sample_owners={rid:[] for rid in sample_ids}
-        for match in matches:
-            for rid in match['right_record_ids']:sample_owners[rid].append(match['left_record_id'])
-        boundary=[]
-        if faces:
-            boundaries=STRtree([g.boundary for g,_ in faces])
-            boundary=[rid for rid,point in zip(sample_ids,points) if len(boundaries.query(point,predicate='intersects'))]
+            encoder = Bridge(stage / 'encoder')
+            summarized, stats_reader, matches = _summarize(
+                encoder, template, faces, factor, p, elements, sample_file, samples, reader, values)
+            features, centres, updates = face_indices(
+                stats_reader.data, faces, relations, matches, elements, p, factor, values)
+            _publish_indices(encoder, summarized, stats_reader, elements, p, updates, folder / name, faces)
+            if centres:
+                centre_name = _publish_centres(encoder, centres, folder, name, template)
+        sample_owners, boundary = _membership(faces, matches, values.ids, values.points)
         report={'schema':'mapgis-agent/geochemistry-combination/1','sources':sources,'samples':samples,'elements':[e.model_dump(mode='json') for e in elements],
             'parameters':parameter_data,'coordinate_frame':template['crs'],'metres_per_coordinate_unit':factor,'features':features,
-            'metrics':{'regions':len(faces),'sample_records':len(points),'assigned_sample_records':sum(bool(v) for v in sample_owners.values()),
+            'metrics':{'regions':len(faces),'sample_records':len(values.points),'assigned_sample_records':sum(bool(v) for v in sample_owners.values()),
                 'unassigned_sample_records':sum(not v for v in sample_owners.values()),'multiply_assigned_samples':sum(len(v)>1 for v in sample_owners.values()),
                 'boundary_samples':len(boundary),'area_m2':_finite(math.fsum(f['area_m2'] for f in features))},
             'boundary_sample_record_ids':boundary,'unassigned_sample_record_ids':[rid for rid,v in sample_owners.items() if not v],
@@ -253,23 +261,7 @@ def prepare_combination(bridge,samples,elements,parameters,template,request_id):
             report['concentration_centres']={'definition':'All physical samples attaining the observed maximum for each MEMBER element within each declared face; all exact ties retained. No interpolation, geometric-centroid substitution or inferred deposit centre.',
                 'columns':['component_id','element','physical_record_id','value','X','Y'],'rows':centres,
                 'native_output':centre_name if centres else 'NONE_NO_OBSERVED_CENTRES'}
-        input_rows=[[rid,scalar(reader.data.iloc[i][p.sample_id_field]) if p.sample_id_field else None,point.x,point.y,*values[i]] for i,(rid,point) in enumerate(zip(sample_ids,points))]
-        feature_columns=['component_id','members','area_m2','area_km2','sample_count','strength','status']
-        feature_rows=[[f['id'],';'.join(f['members']),f['area_m2'],f['area_km2'],f['sample_count'],f['strength'],f['status']] for f in features]
-        element_columns=['component_id','element','member','unit','threshold','background','weight','mean','minimum','maximum','sample_sd','above_threshold','ratio_to_threshold','scale_threshold_km2','rnap_km2']
-        element_rows=[[f['id'],e.name,e.name in f['members'],*[f['elements'][e.name][c] for c in element_columns[3:]]] for f in features for e in elements]
-        match_rows=[[f['id'],rid] for f in features for rid in f['sample_record_ids']]
-        sheets={'InputSamples':[['physical_record_id','declared_sample_id','X','Y',*columns],*input_rows],
-            'Features':[feature_columns,*feature_rows],'Elements':[element_columns,*element_rows],
-            'SampleMembership':[['component_id','physical_record_id'],*match_rows],
-            'RegionLineage':[['component_id','element','source_physical_record_id'],*relation_rows]}
-        if p.concentration_centres:sheets['ConcentrationCentres']=[report['concentration_centres']['columns'],*centres]
-        _write_workbook(folder/'analysis.xlsx',sheets)
-        for file,header,rows in [('features.csv',feature_columns,feature_rows),('elements.csv',element_columns,element_rows)]:
-            with (folder/file).open('w',encoding='utf-8-sig',newline='') as stream:
-                writer=csv.writer(stream);writer.writerow(header)
-                writer.writerows([[json_text(v) if isinstance(v,str) and v.lstrip().startswith(('=','+','-','@')) else v for v in row] for row in rows])
-        (folder/'analysis.json').write_text(json_text(report),encoding='utf8')
+        _write_tables(folder, values, features, elements, relation_rows, report, centres)
         return finish_bundle(bridge,request_id,folder,{'backend':'GEOS and existing native creation/spatial-summary/attribute-schema writers',
             'metrics':report['metrics'],'native_output':report['native_output'],'source_preserved':True,
             'native_save_reopen':'separate original native operation, not inferred from parser readback'})

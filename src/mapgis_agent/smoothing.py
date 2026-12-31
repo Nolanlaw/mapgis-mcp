@@ -11,7 +11,8 @@ import math
 import numpy as np
 from scipy.interpolate import make_interp_spline
 
-from .core import BridgeError, native_ids
+from .foundation import BridgeError
+from .io.native import native_ids
 from .topology import _wp_arc_records
 
 

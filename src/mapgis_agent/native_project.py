@@ -6,15 +6,20 @@ import json
 import shutil
 import uuid
 import math
-import os
-import psutil
 from contextlib import ExitStack
 
-from .core import Bridge,BridgeError,read_native,json_text,sha
-from .artifacts import begin_bundle,finish_bundle,fail_bundle,reconcile_bundle
-from .native_backend import backend_configuration,_run_child,KINDS,completed_native_child
+from .ledger.requests import RequestLedger as Bridge
+from .foundation import BridgeError, file_sha, json_text, sha
+from .native_business.project_layers import (
+    companion_source, copy_layer, edit_plan, project_layer, remove_staged_layer,
+)
+from .artifacts import begin_bundle,finish_bundle,fail_bundle
+from .native_business.reconcile_helpers import (
+    fresh_output_folder, read_context, record_producer, recover_native, require_sources_unchanged,
+)
+from .native_backend import backend_configuration,_run_child
 from .native_paths import NativePathAlias
-from .raster import file_sha
+from .native_business.plot_paths import postscript_path
 from .symbol_library import freeze_system_library,system_library_info
 
 
@@ -100,18 +105,7 @@ def prepare_native_project(bridge:Bridge,layers:list[dict],parameters:dict,reque
     sources=[];expected=[]
     for layer in layers:
         if set(layer)!={'file','expected_sha256'}:raise BridgeError('NATIVE_PROJECT_LAYER_PARAMETERS')
-        path=Path(layer['file']).resolve(strict=True)
-        sources.append({'file':str(path),'sha256':layer['expected_sha256']})
-        if path.suffix.lower()=='.msi':
-            item={'kind':11,'active':1,'suffix':'.msi'}
-            companion=path.with_name(path.name+'.json')
-            if companion.is_file():
-                witness=json.loads(companion.read_text(encoding='utf8'))
-                if witness.get('native_sha256')!=layer['expected_sha256']:raise BridgeError('MSI_SIDECAR_MISMATCH')
-                item['sidecar']=str(companion);sources.append({'file':str(companion),'sha256':file_sha(companion)})
-        else:
-            _,reader,_=read_native(path);item={'kind':KINDS[reader.shapeType],'active':len(reader.geom),'suffix':path.suffix.lower()}
-        expected.append(item|{'file':str(path),'sha256':layer['expected_sha256']})
+        expected.append(project_layer(layer['file'], layer['expected_sha256'], sources))
     from .multimedia import project_media_dependencies,copy_media_dependencies
     media=project_media_dependencies(expected);sources+=media
     library,library_sources=freeze_system_library(parameters.get('system_library'));sources+=library_sources
@@ -122,9 +116,9 @@ def prepare_native_project(bridge:Bridge,layers:list[dict],parameters:dict,reque
     try:
         executable,bas=backend_configuration(bridge.root);files=stage/'files';files.mkdir();names=[]
         for i,item in enumerate(expected,1):
-            filename=f'layer-{i:03d}'+item['suffix'];names.append(filename);shutil.copyfile(item['file'],files/filename)
-            if file_sha(files/filename)!=item['sha256']:raise BridgeError('STALE_SOURCE')
-            if item.get('sidecar'):shutil.copyfile(item['sidecar'],files/(filename+'.json'))
+            filename = f"layer-{i:03d}{item['suffix']}"
+            names.append(filename)
+            copy_layer(item, files / filename)
         copy_media_dependencies(media,files)
         # The native factory resolves members relative to the list directory.
         listing=files/'layers.txt';listing.write_text(str(len(names))+'\n'+'\n'.join(names)+'\n',encoding='ascii')
@@ -180,85 +174,8 @@ def prepare_project_edit(bridge:Bridge,file:str,expected_sha256:str,layers:list[
     library,library_sources=_project_library(source,expected_sha256)
     selected_environment=_environment(environment,info['environment'])
     sources=[{'file':str(source),'sha256':expected_sha256}]+library_sources
-    members=[]
-    for index,item in enumerate(info['layers'],1):
-        members.append({**item,'name':f'input-{index:03d}'+Path(item['file']).suffix.lower()})
-        sources.append({'file':item['file'],'sha256':item['sha256']})
-    original_count=len(members)
-    choices=[];seen=set();current=set()
-    for position,choice in enumerate(layers,1):
-        if not isinstance(choice,dict):raise BridgeError('PROJECT_LAYER_PARAMETERS')
-        if 'source_index' in choice:
-            index=choice['source_index']
-            if (set(choice)-{'source_index','state','display_limits','replacement'} or type(index) is not int
-                    or not 1<=index<=original_count or index in seen):raise BridgeError('PROJECT_SOURCE_INDEX')
-            seen.add(index);member=members[index-1]
-            if 'replacement' in choice:
-                replacement=choice['replacement']
-                if not isinstance(replacement,dict) or set(replacement)!={'file','expected_sha256'}:raise BridgeError('PROJECT_REPLACEMENT')
-                path=Path(replacement['file']).resolve(strict=True)
-                if file_sha(path)!=replacement['expected_sha256']:raise BridgeError('STALE_SOURCE')
-                if member['kind']==11:
-                    if path.suffix.lower()!='.msi':raise BridgeError('PROJECT_REPLACEMENT_KIND')
-                    frames=[]
-                    for image,fingerprint in [(Path(member['file']),member['sha256']),(path,replacement['expected_sha256'])]:
-                        sidecar=image.with_name(image.name+'.json')
-                        if sidecar.is_file():
-                            witness=json.loads(sidecar.read_text(encoding='utf8'))
-                            if witness.get('native_sha256')!=fingerprint:raise BridgeError('MSI_SIDECAR_MISMATCH')
-                            frames.append(witness['raster'].get('crs_wkt') or witness['raster'].get('gcp_crs_wkt'))
-                        else:frames.append(None)
-                    from pyproj import CRS
-                    if bool(frames[0])!=bool(frames[1]) or frames[0] and not CRS(frames[0]).equals(CRS(frames[1])):
-                        raise BridgeError('PROJECT_REPLACEMENT_COORDINATE_FRAME')
-                    active=1
-                else:
-                    raw,reader,_=read_native(path)
-                    if KINDS[reader.shapeType]!=member['kind']:raise BridgeError('PROJECT_REPLACEMENT_KIND')
-                    from pymapgis.reader import _read_crs
-                    import io
-                    old_crs,old_factor=_read_crs(io.BytesIO(Path(member['file']).read_bytes()))
-                    new_crs,new_factor=_read_crs(io.BytesIO(raw))
-                    from pyproj import CRS
-                    if old_factor!=new_factor or bool(old_crs)!=bool(new_crs) or old_crs and not CRS(old_crs).equals(CRS(new_crs)):
-                        raise BridgeError('PROJECT_REPLACEMENT_COORDINATE_FRAME')
-                    active=len(reader.geom)
-                member={**member,'file':str(path),'sha256':replacement['expected_sha256'],'active':active}
-                members[index-1]=member
-        else:
-            if set(choice)-{'file','expected_sha256','state','display_limits'} or not {'file','expected_sha256'}<=set(choice):
-                raise BridgeError('PROJECT_LAYER_PARAMETERS')
-            path=Path(choice['file']).resolve(strict=True)
-            if file_sha(path)!=choice['expected_sha256']:raise BridgeError('STALE_SOURCE')
-            if path.suffix.lower()=='.msi':kind=11;active=1
-            else:
-                _,reader,_=read_native(path);kind=KINDS[reader.shapeType];active=len(reader.geom)
-            member={'file':str(path),'sha256':choice['expected_sha256'],'kind':kind,'active':active,
-                    'name':f'new-{position:03d}'+path.suffix.lower(),'state':1,'display_limits':[0,0]}
-            members.append(member);index=0
-        state=choice.get('state',member['state'])
-        if type(state) is not int or not 0<=state<=3 or member['kind']==11 and state>1:
-            raise BridgeError('PROJECT_NATIVE_STATE')
-        if state==3:
-            if member['kind'] in current:raise BridgeError('PROJECT_CURRENT_LAYER_CONFLICT')
-            current.add(member['kind'])
-        limits=choice.get('display_limits',member['display_limits'])
-        if (not isinstance(limits,list) or len(limits)!=2
-                or any(type(v) not in (int,float) or not math.isfinite(v) for v in limits)
-                or limits[1]>0 and limits[0]>limits[1]):
-            raise BridgeError('PROJECT_DISPLAY_LIMITS: finite [minimum,maximum] native drawing scales; maximum <=0 is unbounded')
-        choices.append({**member,'source_index':index,'state':state,'display_limits':limits})
-    # Every original dependency is cloned before native references change.
-    # Only desired files enter the published bundle after the child has exited.
-    source_keys={(item['file'],item['sha256']) for item in sources}
-    for member in members:
-        if (member['file'],member['sha256']) not in source_keys:
-            sources.append({'file':member['file'],'sha256':member['sha256']});source_keys.add((member['file'],member['sha256']))
-        companion=Path(member['file']).with_name(Path(member['file']).name+'.json')
-        if member['kind']==11 and companion.is_file():
-            witness=json.loads(companion.read_text(encoding='utf8'))
-            if witness.get('native_sha256')!=member['sha256']:raise BridgeError('MSI_SIDECAR_MISMATCH')
-            member['sidecar']=str(companion);sources.append({'file':str(companion),'sha256':file_sha(companion)})
+    original_count = len(info['layers'])
+    members, choices = edit_plan(info['layers'], layers, sources)
     from .multimedia import project_media_dependencies,copy_media_dependencies
     media=project_media_dependencies(choices);sources+=media
     name=source.name
@@ -270,9 +187,7 @@ def prepare_project_edit(bridge:Bridge,file:str,expected_sha256:str,layers:list[
         executable,bas=backend_configuration(bridge.root);files=stage/'files';files.mkdir()
         snapshot=files/('_snapshot-'+uuid.uuid4().hex+'.mpj');shutil.copyfile(source,snapshot)
         for member in members:
-            target=files/member['name'];shutil.copyfile(member['file'],target)
-            if file_sha(target)!=member['sha256']:raise BridgeError('STALE_SOURCE')
-            if member.get('sidecar'):shutil.copyfile(member['sidecar'],files/(member['name']+'.json'))
+            copy_layer(member, files / member['name'])
         copy_media_dependencies(media,files)
         listing=files/'edit.txt';listing.write_text(str(original_count)+'\n'+
             '\n'.join(m['name'] for m in members[:original_count])+'\n'+str(len(choices))+'\n'+
@@ -284,8 +199,7 @@ def prepare_project_edit(bridge:Bridge,file:str,expected_sha256:str,layers:list[
         desired={c['name'] for c in choices}
         for member in members:
             if member['name'] not in desired:
-                (files/member['name']).unlink()
-                if member.get('sidecar'):(files/(member['name']+'.json')).unlink()
+                remove_staged_layer(member, files)
         for choice in choices:
             if file_sha(files/choice['name'])!=choice['sha256']:raise BridgeError('PROJECT_LAYER_BYTES_CHANGED')
         _copy_project_library(library,files,name)
@@ -312,9 +226,8 @@ def finish_project_plot(bridge,request_id,stage,payload,execution,events,recover
     """Finish the existing native PS; only its standard-format conversion can repeat."""
     from .native_plot import _ghostscript,_render_check,validate_eps,normalize_native_ps
     from .symbol_library import system_library_info
-    context_file=stage/'plot-context.json'
-    if file_sha(context_file)!=payload['context_sha256']:raise BridgeError('PLOT_RECOVERY_CONTEXT_CHANGED')
-    context=json.loads(context_file.read_text(encoding='utf8'));info=context['info'];library=context['library']
+    context = read_context(stage / 'plot-context.json', payload, 'PLOT_RECOVERY_CONTEXT_CHANGED')
+    info=context['info'];library=context['library']
     receipt=bridge.status(request_id)
     for member in receipt['sources']:
         if file_sha(Path(member['file']))!=member['sha256']:raise BridgeError('STALE_SOURCE')
@@ -332,18 +245,14 @@ def finish_project_plot(bridge,request_id,stage,payload,execution,events,recover
         for e,(i,layer) in zip(drawn,visible)):raise BridgeError('PROJECT_PLOT_LAYER_MISMATCH')
     postscript=stage/'map.ps';saved=[e for e in events if e.get('event')=='plot_saved']
     if len(saved)!=1 or saved[0]['sha256']!=file_sha(postscript):raise BridgeError('PLOT_POSTSCRIPT_CHANGED')
-    files=bridge.destination_path(stage/'files')
-    if files.exists():
-        if not recovered:raise BridgeError('PLOT_FILES_ALREADY_EXIST')
-        retained=bridge.destination_path(stage/('incomplete-files-'+uuid.uuid4().hex[:8]))
-        if files.parent!=stage.resolve() or retained.parent!=stage.resolve():raise BridgeError('PLOT_STAGE_IDENTITY')
-        files.rename(retained)
-    files.mkdir();diagnostics=bridge.destination_path(stage/('plot-check-'+uuid.uuid4().hex[:8]));diagnostics.mkdir()
+    files = fresh_output_folder(bridge, stage, recovered, exists_error='PLOT_FILES_ALREADY_EXIST',
+                                scope_error='PLOT_STAGE_IDENTITY')
+    diagnostics=bridge.destination_path(stage/('plot-check-'+uuid.uuid4().hex[:8]));diagnostics.mkdir()
     normalization=normalize_native_ps(_ghostscript(bridge.root),diagnostics,postscript,files/'map.eps',view['paper_mm'])
     eps=validate_eps(files/'map.eps',view['paper_mm']);render=_render_check(_ghostscript(bridge.root),files,files/'map.eps',view['paper_mm'])
     (files/'ghostscript.json').rename(diagnostics/'ghostscript.json')
     render['preview']=str(Path(receipt['output']).with_name('preview.png'))
-    if any(file_sha(Path(s['file']))!=s['sha256'] for s in receipt['sources']):raise BridgeError('STALE_SOURCE')
+    require_sources_unchanged(receipt['sources'])
     return finish_bundle(bridge,request_id,files,{'backend':'MapGIS mapprj60/mapdsp60/winout60','native_execution':execution,
         'view':view,'native_display_scale':display_scale,'environment':info['environment'],'eps':eps,'render_check':render,'normalization':normalization,
         'system_library':None if library is None else {'folder':library['folder'],'manifest_sha256':library['manifest_sha256']},
@@ -351,20 +260,15 @@ def finish_project_plot(bridge,request_id,stage,payload,execution,events,recover
         'native_postscript_sha256':saved[0]['sha256']})
 
 
-def reconcile_project_plot(bridge,request_id):
-    receipt=bridge.status(request_id);stage=bridge.destination_path(receipt['stage'])
-    if receipt['state'] not in {'RUNNING','FAILED'} or (stage/'complete.json').is_file():return reconcile_bundle(bridge,request_id)
-    if 'context_sha256' not in receipt['payload']:
+def _check_plot_protocol(payload):
+    if 'context_sha256' not in payload:
         raise BridgeError('PLOT_RECOVERY_CONTEXT_MISSING: retain the old request; no native plot was repeated')
-    if receipt['state']=='RUNNING':
-        owner=json.loads((stage/'producer.json').read_text(encoding='utf8'))
-        try:
-            process=psutil.Process(owner['pid'])
-            if abs(process.create_time()-owner['start'])<.01 and process.exe()==owner['executable']:raise BridgeError('ARTIFACT_PRODUCER_RUNNING')
-        except psutil.NoSuchProcess:pass
-    complete=completed_native_child(stage/'native','project-plot.json')
-    if complete is None:raise BridgeError('ARTIFACT_INCOMPLETE: original native plot is still running; no call repeated')
-    return finish_project_plot(bridge,request_id,stage,receipt['payload'],*complete,recovered=True)
+
+
+def reconcile_project_plot(bridge,request_id):
+    return recover_native(bridge, request_id, finish_project_plot,
+                          'original native plot is still running; no call repeated',
+                          log_name='project-plot.json', guard_failed=False, validate=_check_plot_protocol)
 
 
 def _plot_inputs(root,file,expected_sha256,system_library=None):
@@ -379,6 +283,9 @@ def _plot_inputs(root,file,expected_sha256,system_library=None):
         if path.parent!=source.parent:raise BridgeError('PORTABLE_PROJECT_REQUIRED: create a project bundle with sibling dependencies first')
         if path.name.casefold() in names:raise BridgeError('PROJECT_DEPENDENCY_COLLISION')
         names.add(path.name.casefold());sources.append({'file':str(path),'sha256':layer['sha256']})
+        companion = companion_source(layer)
+        if companion:
+            sources.append(companion)
     from .multimedia import project_media_dependencies
     sources+=project_media_dependencies(info['layers'])
     library,library_sources=freeze_system_library(system_library)
@@ -400,7 +307,7 @@ def prepare_project_plot(bridge:Bridge,file:str,expected_sha256:str,view:dict,re
     stage,receipt,new=begin_bundle(bridge,payload,request_id,sources,'map.eps')
     if not new:return receipt
     try:
-        owner=psutil.Process();(stage/'producer.json').write_text(json_text({'pid':os.getpid(),'start':owner.create_time(),'executable':owner.exe()}),encoding='utf8')
+        record_producer(stage)
         (stage/'plot-context.json').write_text(context,encoding='utf8')
         executable,bas=backend_configuration(bridge.root);project=stage/'project';project.mkdir()
         for member in sources:
@@ -414,7 +321,7 @@ def prepare_project_plot(bridge:Bridge,file:str,expected_sha256:str,view:dict,re
         logs=stage/'native';logs.mkdir()
         with ExitStack() as stack:
             alias=stack.enter_context(NativePathAlias(stage))
-            args=[str(executable),'project','plot.ps',str(bas.parent),str(alias.path/'project'/source.name),str(alias.path/'view.txt'),str(alias.path/'map.ps')]
+            args=[str(executable),'project','plot.ps',str(bas.parent),str(alias.path/'project'/source.name),str(alias.path/'view.txt'),postscript_path(alias, 'map.ps')]
             if library:
                 snapshot_system_library(library,stage);args.append(str(alias.path/'system-library'))
             execution,events=_run_child(args,logs,'project-plot.json')

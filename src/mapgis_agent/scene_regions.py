@@ -7,8 +7,10 @@ import numpy as np
 from shapely import intersects_xy,segmentize
 from pydantic import BaseModel,ConfigDict,Field
 from pymapgis.reader import _read_crs
-from .core import BridgeError,read_native,native_ids,sha,json_text
-from .raster import explicit_crs,file_sha
+from .foundation import BridgeError, file_sha, sha, strict_json_text as json_text
+from .io.crs_sidecar import explicit_crs
+from .io.native import native_ids
+from .snapshot import read_native
 
 class RegionOverlayInput(BaseModel):
     model_config=ConfigDict(extra='forbid',strict=True,allow_inf_nan=False)

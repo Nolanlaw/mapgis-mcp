@@ -4,9 +4,9 @@ import ctypes as C
 import math
 import numpy as np
 from shapely.geometry import MultiPoint,Point
-from .core import BridgeError
-from .grid_analysis import _gdal,_LOCK
-from .raster import GroundControlPoint,fit_affine,AffineFitError
+from .foundation import BridgeError
+from .raster_runtime.gdal_runtime import _gdal, _LOCK
+from .raster import GroundControlPoint, fit_affine, AffineFitError
 
 
 class _GCP(C.Structure):
@@ -53,6 +53,20 @@ def _statistics(predicted,expected):
         'residuals_xy':residual.tolist()}
 
 
+def _checkpoints(xy, checkpoints, max_checkpoint_error):
+    if not isinstance(checkpoints,list) or len(checkpoints)>1000:raise BridgeError('GCP_CHECKPOINTS')
+    if max_checkpoint_error is not None and not checkpoints:raise BridgeError('GCP_CHECKPOINTS_REQUIRED: a checkpoint tolerance needs actual withheld points')
+    checked=[];heldout=set()
+    controls = set(map(tuple, xy))
+    for point in checkpoints:
+        if not isinstance(point,dict) or set(point)!={'pixel','world'} or any(not isinstance(point[k],list) or len(point[k])!=2 or any(type(v) not in (int,float) or not math.isfinite(v) for v in point[k]) for k in ['pixel','world']):raise BridgeError('GCP_CHECKPOINTS: finite pixel/world pairs required')
+        pixel=tuple(point['pixel'])
+        if pixel in controls:raise BridgeError('GCP_CHECKPOINT_REUSED: fitting controls cannot be independent checkpoints')
+        if pixel in heldout:raise BridgeError('GCP_CHECKPOINT_DUPLICATE')
+        heldout.add(pixel);checked.append(point)
+    return checked
+
+
 def validate_gcp_model(gcps,method,checkpoints,max_error,max_inverse_error,max_checkpoint_error=None):
     minimum={'affine':3,'polynomial2':6,'polynomial3':10,'tps':3}
     if method not in minimum:raise BridgeError('WARP_GCP_MODEL: affine, polynomial2, polynomial3 or tps required')
@@ -67,15 +81,7 @@ def validate_gcp_model(gcps,method,checkpoints,max_error,max_inverse_error,max_c
     normalized=(xy-xy.mean(axis=0))/span
     matrix=np.column_stack([normalized[:,0]**a*normalized[:,1]**b for total in range(degree+1) for a in range(total+1) for b in [total-a]])
     if np.linalg.matrix_rank(matrix)<matrix.shape[1] or np.linalg.matrix_rank(world-world[0])<2:raise BridgeError('GCP_DEGENERATE: requested order is not identifiable in both frames')
-    if not isinstance(checkpoints,list) or len(checkpoints)>1000:raise BridgeError('GCP_CHECKPOINTS')
-    if max_checkpoint_error is not None and not checkpoints:raise BridgeError('GCP_CHECKPOINTS_REQUIRED: a checkpoint tolerance needs actual withheld points')
-    checked=[];heldout=set()
-    for point in checkpoints:
-        if not isinstance(point,dict) or set(point)!={'pixel','world'} or any(not isinstance(point[k],list) or len(point[k])!=2 or any(type(v) not in (int,float) or not math.isfinite(v) for v in point[k]) for k in ['pixel','world']):raise BridgeError('GCP_CHECKPOINTS: finite pixel/world pairs required')
-        pixel=tuple(point['pixel'])
-        if pixel in set(map(tuple,xy)):raise BridgeError('GCP_CHECKPOINT_REUSED: fitting controls cannot be independent checkpoints')
-        if pixel in heldout:raise BridgeError('GCP_CHECKPOINT_DUPLICATE')
-        heldout.add(pixel);checked.append(point)
+    checked = _checkpoints(xy, checkpoints, max_checkpoint_error)
     model=None
     try:
         if method=='affine':

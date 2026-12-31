@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from dataclasses import asdict
-import hashlib
 import json
 import math
 from pathlib import Path
@@ -10,38 +9,17 @@ import struct
 
 from pyproj import CRS
 
-from .core import Bridge, BridgeError, json_text, sha
+from .foundation import BridgeError, file_sha, json_text, sha
+from .io.crs_sidecar import explicit_crs
+from .ledger.sqlite_ledger import SQLiteLedger as Bridge
 from ._vendor.stratigraphic_amenity.georef.transform import GroundControlPoint, fit_affine
 from ._vendor.stratigraphic_amenity.georef.errors import AffineFitError
-
-
-def file_sha(path: Path) -> str:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def affine_point(coefficients: list[float], point: list[float]) -> tuple[float, float]:
     a, b, c, d, e, f = coefficients
     x, y = point
     return a*x+b*y+c, d*x+e*y+f
-
-
-def explicit_crs(value: dict) -> CRS | None:
-    # A named native grid is useful even when the old file has no datum metadata.
-    if value.get("kind") == "local":
-        reference = value.get("reference_sha256", "")
-        if (value.get("axis_order") != "xy" or not value.get("name")
-                or value.get("unit") not in {"metre", "millimetre", "unknown"}
-                or len(reference) != 64 or any(c not in "0123456789abcdef" for c in reference)):
-            raise BridgeError("EXPLICIT_LOCAL_FRAME: name, xy axes, unit and reference_sha256 required")
-        return None
-    definition = value.get("definition", "")
-    if value.get("axis_order") != "xy" or not isinstance(definition, str) or not (
-        definition.upper().startswith(("EPSG:", "PROJCRS[", "GEOGCRS[", "PROJCS[", "GEOGCS["))
-        or "+proj=" in definition and ("+datum=" in definition or "+ellps=" in definition)
-    ):
-        raise BridgeError("EXPLICIT_CRS: supply EPSG/WKT or full PROJ definition with datum/ellipsoid and axis_order=xy; no guessed UTM datum")
-    return CRS.from_user_input(definition)
 
 
 def crs_metadata(value: dict, resolved: CRS | None) -> dict:

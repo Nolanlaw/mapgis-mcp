@@ -7,18 +7,22 @@ import json
 import os
 import re
 import shutil
-import subprocess
-import time
 import uuid
 
 import numpy as np
-import psutil
 import rasterio
 
-from .artifacts import begin_bundle,finish_bundle,fail_bundle,reconcile_bundle
-from .core import Bridge,BridgeError,json_text,sha
+from .artifacts import begin_bundle,finish_bundle,fail_bundle
+from .native_business.reconcile_helpers import record_producer, recover_bundle, read_context
+from .ledger.requests import RequestLedger as Bridge
+from .foundation import BridgeError, atomic_write_json, file_sha, json_text, sha
+from .native_business.print_raster import check_tiff_ink
+from .native_business import converter
 from .native_plot import _ghostscript,_render_check,_pixel_comparison,_matching_pixels,validate_eps,LOSSLESS_PDF_IMAGE_OPTIONS
-from .raster import file_sha
+
+# Keep the export-specific Popen hook local. Changing it must not affect MCP
+# imports or other workers sharing the interpreter.
+subprocess = converter
 
 
 NAMES={'pdf':'map.pdf','tiff':'map.tif','jpeg':'map.jpg'}
@@ -28,12 +32,6 @@ def _scoped(stage,path):
     if not path.resolve().is_relative_to(stage.resolve()):raise BridgeError('EXPORT_STAGE_IDENTITY')
     return path
 
-
-def _record(path:Path,value):
-    temporary=path.with_name(path.name+'.'+uuid.uuid4().hex+'.tmp')
-    with temporary.open('x',encoding='utf8') as stream:
-        stream.write(json_text(value));stream.flush();os.fsync(stream.fileno())
-    os.replace(temporary,path)
 
 
 def _gs_identity(executable):
@@ -50,55 +48,6 @@ def _command(context,format,target,snapshot):
     return command
 
 
-def _live_converter(folder,command):
-    """Reconcile one exact command, including the small Popen/start-record gap."""
-    started=folder/'process-start.json';process=None
-    if started.exists():
-        identity=json.loads(started.read_text(encoding='utf8'))
-        if identity['command']!=command:raise BridgeError('EXPORT_CONVERSION_CHANGED')
-        try:
-            candidate=psutil.Process(identity['pid'])
-            if (abs(candidate.create_time()-identity['start'])<.01 and Path(candidate.exe()).resolve()==Path(command[0]).resolve()
-                and candidate.cmdline()==command):
-                process=candidate
-        except psutil.NoSuchProcess:pass
-        except psutil.AccessDenied as error:raise BridgeError('EXPORT_PROCESS_IDENTITY_UNAVAILABLE') from error
-    else:
-        # An interrupted parent may not yet have persisted Popen's PID. Match
-        # only this owned attempt's complete argv; never act on a process name.
-        for candidate in psutil.process_iter(['name']):
-            if (candidate.info['name'] or '').casefold()!=Path(command[0]).name.casefold():continue
-            try:
-                if candidate.cmdline()==command and Path(candidate.exe()).resolve()==Path(command[0]).resolve():
-                    if process is not None:raise BridgeError('EXPORT_PROCESS_IDENTITY_AMBIGUOUS')
-                    process=candidate
-            except (psutil.NoSuchProcess,psutil.AccessDenied):continue
-    if process is not None and process.is_running():
-        if time.time()-process.create_time()<=125:return {'pid':process.pid,'start':process.create_time(),'executable':process.exe()}
-        process.terminate();process.wait(timeout=5)
-        raise BridgeError('EXPORT_CONVERSION_TIMEOUT: exact owned converter stopped; candidate retained')
-    return None
-
-
-def _execute(command,folder,target):
-    folder.mkdir(parents=True,exist_ok=True)
-    with (folder/'stdout.txt').open('xb') as stdout,(folder/'stderr.txt').open('xb') as stderr:
-        process=subprocess.Popen(command,cwd=folder,stdout=stdout,stderr=stderr,creationflags=subprocess.CREATE_NO_WINDOW)
-        try:
-            _record(folder/'process-start.json',{'pid':process.pid,'start':psutil.Process(process.pid).create_time(),'command':command})
-        except BaseException:
-            process.kill();process.wait();raise
-        timed_out=False
-        try:process.wait(timeout=120)
-        except subprocess.TimeoutExpired:
-            timed_out=True;process.kill();process.wait()
-    result={'command':command,'pid':process.pid,'returncode':process.returncode,'timed_out':timed_out,
-            'output_sha256':file_sha(target) if target.is_file() else None}
-    _record(folder/'process.json',result)
-    if timed_out or process.returncode or not target.is_file():raise BridgeError('PLOT_EXPORT_FAILED: '+str(folder))
-    return result
-
-
 def _candidate(stage,context,format,context_sha,*,fresh=False):
     root=_scoped(stage,stage/'formats'/format);root.mkdir(parents=True,exist_ok=True);pointer=root/'attempt.json'
     if pointer.exists() and not fresh:
@@ -107,7 +56,7 @@ def _candidate(stage,context,format,context_sha,*,fresh=False):
         folder=_scoped(stage,root/attempt['directory']);target=_scoped(stage,folder/NAMES[format])
         command=_command(context,format,target,stage/'source.eps')
         if attempt['command']!=command:raise BridgeError('EXPORT_CONVERSION_CHANGED')
-        pending=_live_converter(folder,command)
+        pending=converter.live_converter(folder,command)
         if pending:return {'pending':pending,'new':False}
         completed=folder/'validated.json';process=folder/'process.json'
         if process.exists():
@@ -128,8 +77,8 @@ def _candidate(stage,context,format,context_sha,*,fresh=False):
     # retained; a retry never overwrites a file another converter could own.
     folder=root/('attempt-'+uuid.uuid4().hex);folder.mkdir();target=folder/NAMES[format]
     command=_command(context,format,target,stage/'source.eps')
-    _record(pointer,{'context_sha256':context_sha,'directory':folder.name,'command':command})
-    execution=_execute(command,folder,target)
+    atomic_write_json(pointer,{'context_sha256':context_sha,'directory':folder.name,'command':command})
+    execution=converter.execute(command,folder,target)
     return {'file':target,'execution':execution,'new':True}
 
 
@@ -139,14 +88,19 @@ def _check_format(stage,context,format,target,unacknowledged=False):
     if format in {'tiff','jpeg'}:
         with rasterio.open(target) as raster:
             if [raster.width,raster.height]!=pixels or raster.count!=3 or raster.dtypes!=('uint8',)*3:raise BridgeError('PLOT_EXPORT_IMAGE_PROFILE')
-            ink=sum(int(np.any(raster.read(window=window)<245,axis=0).sum()) for _,window in raster.block_windows(1))
+            if format == 'tiff':
+                if raster.driver != 'GTiff':
+                    raise BridgeError('PLOT_EXPORT_IMAGE_PROFILE')
+                ink = check_tiff_ink(raster)
+            else:
+                ink = sum(int(np.any(raster.read(window=w) < 245, axis=0).sum()) for _, w in raster.block_windows(1))
         if not ink:raise BridgeError('PLOT_EXPORT_EMPTY_IMAGE')
         if unacknowledged:
             # A complete process receipt is unavailable after parent loss.
             # Verify every pixel against a diagnostic conversion, preserving
             # the original image and its timestamps. No native edit is replayed.
             reference=diagnostics/NAMES[format]
-            _execute(_command(context,format,reference,stage/'source.eps'),diagnostics/'converter',reference)
+            converter.execute(_command(context,format,reference,stage/'source.eps'),diagnostics/'converter',reference)
             with rasterio.open(target) as original,rasterio.open(reference) as expected:
                 if original.profile!=expected.profile:raise BridgeError('EXPORT_UNACKNOWLEDGED_IMAGE_CHANGED')
                 if any(not np.array_equal(original.read(window=w),expected.read(window=w)) for _,w in original.block_windows(1)):
@@ -165,7 +119,7 @@ def _check_format(stage,context,format,target,unacknowledged=False):
         comparison=_pixel_comparison(_render_check(executable,first,stage/'source.eps',paper,dpi=300),
                                      _render_check(executable,second,target,paper,dpi=300))
     comparison.update(comparison_dpi=comparison_dpi,screen_comparison=screen_comparison)
-    _record(stage/'pdf-comparison.json',comparison)
+    atomic_write_json(stage/'pdf-comparison.json',comparison)
     if not (_matching_pixels(comparison) and comparison['fraction_within_5']>=.99):raise BridgeError('PLOT_EXPORT_PDF_VISUAL_CHANGE')
     return {'size_px_72dpi':render['size_px'],'preview_matches_eps':True,
             **comparison,'mean_channel_difference':comparison['pixel_mean_absolute_difference']}
@@ -190,14 +144,19 @@ def _advance(bridge,request_id,stage,context,recovered=False):
             except (BridgeError,rasterio.errors.RasterioIOError) as error:
                 if candidate['execution'].get('returncode') is not None:raise
                 if isinstance(error,BridgeError) and not str(error).startswith(('PLOT_EXPORT_INVALID_PDF','PLOT_EXPORT_IMAGE_PROFILE',
-                    'PLOT_EXPORT_EMPTY_IMAGE','PLOT_EXPORT_PDF_VISUAL_CHANGE','EXPORT_UNACKNOWLEDGED_IMAGE_CHANGED')):raise
+                    'PLOT_EXPORT_EMPTY_IMAGE','PLOT_EXPORT_INSUFFICIENT_INK',
+                    'PLOT_EXPORT_PDF_VISUAL_CHANGE','EXPORT_UNACKNOWLEDGED_IMAGE_CHANGED')):raise
                 # An unacknowledged partial file is not a completed format.
                 # Keep it and produce one fresh, isolated output from the EPS.
                 partial={'file':str(target),'sha256':file_sha(target),'reason':str(error)}
                 candidate=_candidate(stage,context,format,context_sha,fresh=True);target=candidate['file']
                 candidate['execution']['retained_incomplete_candidate']=partial
                 check=_check_format(stage,context,format,target)
-            _record(target.parent/'validated.json',{'context_sha256':context_sha,'sha256':file_sha(target),'checks':check})
+            atomic_write_json(target.parent/'validated.json',{'context_sha256':context_sha,'sha256':file_sha(target),'checks':check})
+        elif format == 'tiff':
+            # Older validation receipts only proved that some pixel was non-white.
+            # Read the same bytes again without replaying a completed conversion.
+            check = _check_format(stage, context, format, target)
         else:check=candidate['checks']
         if output.exists() and file_sha(output)!=file_sha(target):raise BridgeError('EXPORT_MEMBER_CHANGED')
         if not output.exists():
@@ -240,23 +199,23 @@ def prepare_plot_export(bridge:Bridge,file:str,expected_sha256:str,parameters:di
     stage,receipt,new=begin_bundle(bridge,payload,request_id,[{'file':str(source),'sha256':expected_sha256}],primary)
     if not new:return receipt
     try:
-        owner=psutil.Process();_record(stage/'producer.json',{'pid':os.getpid(),'start':owner.create_time(),'executable':owner.exe()})
-        _record(stage/'export-context.json',context);shutil.copyfile(source,stage/'source.eps')
+        record_producer(stage)
+        atomic_write_json(stage/'export-context.json',context);shutil.copyfile(source,stage/'source.eps')
         return _advance(bridge,request_id,stage,context)
     except Exception as exc:
         fail_bundle(bridge,request_id,exc);raise
 
 
+def _check_export_protocol(payload):
+    if payload.get('export_protocol') != 4:
+        raise BridgeError('EXPORT_RECOVERY_CONTEXT_MISSING: retain older unsealed request and use a fresh branch')
+
+
+def _resume_export(bridge, request_id, stage, payload):
+    context = read_context(stage / 'export-context.json', payload, 'EXPORT_CONTEXT_CHANGED')
+    return _advance(bridge, request_id, stage, context, recovered=True)
+
+
 def reconcile_plot_export(bridge,request_id):
-    receipt=bridge.status(request_id);stage=bridge.destination_path(receipt['stage'])
-    if receipt['state'] not in {'RUNNING','FAILED'} or (stage/'complete.json').is_file():return reconcile_bundle(bridge,request_id)
-    if receipt['payload'].get('export_protocol')!=4:raise BridgeError('EXPORT_RECOVERY_CONTEXT_MISSING: retain older unsealed request and use a fresh branch')
-    if receipt['state']=='RUNNING':
-        owner=json.loads((stage/'producer.json').read_text(encoding='utf8'))
-        try:
-            process=psutil.Process(owner['pid'])
-            if abs(process.create_time()-owner['start'])<.01 and process.exe()==owner['executable']:raise BridgeError('ARTIFACT_PRODUCER_RUNNING')
-        except psutil.NoSuchProcess:pass
-    if file_sha(stage/'export-context.json')!=receipt['payload']['context_sha256']:raise BridgeError('EXPORT_CONTEXT_CHANGED')
-    context=json.loads((stage/'export-context.json').read_text(encoding='utf8'))
-    return _advance(bridge,request_id,stage,context,recovered=True)
+    return recover_bundle(bridge, request_id, _resume_export, guard_failed=False,
+                          validate=_check_export_protocol)

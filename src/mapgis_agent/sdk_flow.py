@@ -15,14 +15,16 @@ import struct
 from pymapgis import reader as native
 
 from .artifacts import begin_bundle, finish_bundle, fail_bundle
-from .core import Bridge, BridgeError, json_text, read_native, native_ids
+from .ledger.sqlite_ledger import SQLiteLedger as Bridge
+from .foundation import BridgeError, file_sha, json_text
+from .io.native import native_ids
+from .snapshot import read_native
 from .native_backend import backend_configuration, _run_child, native_file_info
-from .native_com import private_com_runtime
+from .native_business.com_common import private_com_runtime
 from .creation import _replace_sections
 from .multimedia import project_media_dependencies, copy_media_dependencies
 from .topology import _wp_arc_records, validate_wp_topology
 from .native_paths import NativePathAlias
-from .raster import file_sha
 from .sdk_catalog import PROFILE_PATH, sdk_describe
 
 LIBRARY = 'MapGisBasCom1.DLL'
@@ -228,7 +230,7 @@ class Planner:
         self.symbols[identity] = shape
         return identity
 
-    def step(self, step):
+    def _resolve_member(self, step):
         if not isinstance(step, dict) or not {'id', 'target', 'member', 'kind'} <= set(step) or set(step) - {'id', 'target', 'member', 'kind', 'arguments', 'expect'}:
             raise BridgeError('SDK_STEP')
         target = self.symbols.get(step['target'])
@@ -256,7 +258,11 @@ class Planner:
         methods = [m for m in self.contract(library, interface=interface)['methods'] if m['name'] == member and m['invoke_kind'] == flags]
         if len(methods) != 1:
             raise BridgeError('SDK_MEMBER_NOT_FOUND: '+member)
-        method = methods[0]; params = method['parameters']; arguments = step.get('arguments', [])
+        return library, interface, member, flags, methods[0]
+
+    @staticmethod
+    def _arguments(step, params):
+        arguments = step.get('arguments', [])
         if not isinstance(arguments, list) or len(arguments) > len(params):
             raise BridgeError('SDK_ARGUMENT_COUNT')
         arguments = list(arguments)
@@ -264,28 +270,66 @@ class Planner:
             if 'default' not in p or p['flags'] & 2:
                 raise BridgeError('SDK_ARGUMENT_REQUIRED: '+p['name'])
             arguments.append({'value': p['default']})
+        return arguments
+
+    def _bind_file(self, target, interface, member, arguments):
         # No implicit file selection or save-to-original. The other Load/Save
         # parameters are database/login arguments and must be empty strings.
-        if member in {'Load', 'Save'}:
-            if len(arguments) != 4 or any(a != {'value': ''} for a in arguments[1:]):
-                raise BridgeError('SDK_LOCAL_FILES_ONLY')
-            key = 'input' if member == 'Load' else 'output'
-            if set(arguments[0]) != {key}:
-                raise BridgeError('SDK_EXPLICIT_FILE_BINDING_REQUIRED')
-            file_id = arguments[0][key]
-            if member == 'Load':
-                if file_id not in self.sources:
-                    raise BridgeError('SDK_INPUT_NOT_FOUND')
-                self.target_sources[step['target']] = file_id; self.used_inputs.add(file_id)
+        if len(arguments) != 4 or any(a != {'value': ''} for a in arguments[1:]):
+            raise BridgeError('SDK_LOCAL_FILES_ONLY')
+        key = 'input' if member == 'Load' else 'output'
+        if set(arguments[0]) != {key}:
+            raise BridgeError('SDK_EXPLICIT_FILE_BINDING_REQUIRED')
+        file_id = arguments[0][key]
+        if member == 'Load':
+            if file_id not in self.sources:
+                raise BridgeError('SDK_INPUT_NOT_FOUND')
+            self.target_sources[target] = file_id; self.used_inputs.add(file_id)
+        else:
+            output = self.destinations.get(file_id)
+            if output is None or output['source'] != self.target_sources.get(target) or file_id in self.saved_outputs:
+                raise BridgeError('SDK_OUTPUT_OWNERSHIP')
+            self.saved_outputs.add(file_id)
+        suffix = Path(self.sources[file_id if member == 'Load' else self.destinations[file_id]['source']]['file']).suffix.lower()
+        required = {'IPntArea': '.wt', 'ILinArea': '.wl', 'IRegArea': '.wp'}[interface]
+        if suffix != required or (member == 'Save' and Path(output['name']).suffix != required):
+            raise BridgeError('SDK_WORKSPACE_FILE_TYPE')
+
+    def _emit_argument(self, p, arg, identity, library, member, ellipsoid_out):
+        shape = _shape(p['type']); vt = shape['vt']
+        if not isinstance(arg, dict):
+            raise BridgeError('SDK_TYPED_ARGUMENT_REQUIRED')
+        if not p['flags'] & 2 and shape['depth'] and vt != 9:
+            raise BridgeError('SDK_INPUT_POINTER_UNSUPPORTED')
+        if p['flags'] & 2:
+            if p['flags'] & 1 or set(arg) != {'out'}:
+                raise BridgeError('SDK_OUT_PARAMETER_REQUIRED')
+            if ellipsoid_out:
+                self.add(arg['out'], {'vt': 'real4'})
+                self.lines.append('\t'.join(('out_real4', arg['out'])))
             else:
-                output = self.destinations.get(file_id)
-                if output is None or output['source'] != self.target_sources.get(step['target']) or file_id in self.saved_outputs:
-                    raise BridgeError('SDK_OUTPUT_OWNERSHIP')
-                self.saved_outputs.add(file_id)
-            suffix = Path(self.sources[file_id if member == 'Load' else self.destinations[file_id]['source']]['file']).suffix.lower()
-            required = {'IPntArea': '.wt', 'ILinArea': '.wl', 'IRegArea': '.wp'}[interface]
-            if suffix != required or (member == 'Save' and Path(output['name']).suffix != required):
-                raise BridgeError('SDK_WORKSPACE_FILE_TYPE')
+                self.add(arg['out'], shape | {'library': library})
+                self.lines.append('\t'.join(('out', str(vt), arg['out'])))
+        elif set(arg) == {'ref'}:
+            previous = self.symbols.get(arg['ref'])
+            if arg['ref'] == identity or not previous or (previous['vt'] != vt and
+                    not (vt == 12 and previous['vt'] in SUPPORTED_VT - {9})) or (vt == 9 and
+                    (previous.get('interface') != shape.get('interface') or previous.get('library') != library)):
+                raise BridgeError('SDK_REFERENCE_TYPE')
+            self.lines.append('ref\t'+_id(arg['ref']))
+        elif set(arg) == {'value'}:
+            self.lines.append('\t'.join(('value', *_literal(vt, arg['value']))))
+        elif member in {'Load', 'Save'} and (set(arg) == {'input'} or set(arg) == {'output'}):
+            self.lines.append('path\t'+next(iter(arg))+'\t'+_id(next(iter(arg.values()))))
+        else:
+            raise BridgeError('SDK_ARGUMENT_BINDING')
+
+    def step(self, step):
+        library, interface, member, flags, method = self._resolve_member(step)
+        params = method['parameters']
+        arguments = self._arguments(step, params)
+        if member in {'Load', 'Save'}:
+            self._bind_file(step['target'], interface, member, arguments)
         result = _shape(method['return']['type']) | {'library': library}
         identity = self.add(step['id'], result)
         self.lines.append('\t'.join(('invoke', identity, _id(step['target']), _hex(member), str(method['member_id']), str(flags), str(len(arguments)), '-')))
@@ -294,33 +338,7 @@ class Planner:
                           type(arguments[0].get('value')) is not int or not 1 <= arguments[0]['value'] <= 50):
             raise BridgeError('SDK_ELLIPSOID_ID: integer 1..50 required')
         for index, (p, arg) in enumerate(zip(params, arguments)):
-            shape = _shape(p['type']); vt = shape['vt']
-            if not isinstance(arg, dict):
-                raise BridgeError('SDK_TYPED_ARGUMENT_REQUIRED')
-            if not p['flags'] & 2 and shape['depth'] and vt != 9:
-                raise BridgeError('SDK_INPUT_POINTER_UNSUPPORTED')
-            if p['flags'] & 2:
-                if p['flags'] & 1 or set(arg) != {'out'}:
-                    raise BridgeError('SDK_OUT_PARAMETER_REQUIRED')
-                if ellipsoid and index == 1:
-                    self.add(arg['out'], {'vt': 'real4'})
-                    self.lines.append('\t'.join(('out_real4', arg['out'])))
-                else:
-                    self.add(arg['out'], shape | {'library': library})
-                    self.lines.append('\t'.join(('out', str(vt), arg['out'])))
-            elif set(arg) == {'ref'}:
-                previous = self.symbols.get(arg['ref'])
-                if arg['ref'] == identity or not previous or (previous['vt'] != vt and
-                        not (vt == 12 and previous['vt'] in SUPPORTED_VT - {9})) or (vt == 9 and
-                        (previous.get('interface') != shape.get('interface') or previous.get('library') != library)):
-                    raise BridgeError('SDK_REFERENCE_TYPE')
-                self.lines.append('ref\t'+_id(arg['ref']))
-            elif set(arg) == {'value'}:
-                self.lines.append('\t'.join(('value', *_literal(vt, arg['value']))))
-            elif member in {'Load', 'Save'} and (set(arg) == {'input'} or set(arg) == {'output'}):
-                self.lines.append('path\t'+next(iter(arg))+'\t'+_id(next(iter(arg.values()))))
-            else:
-                raise BridgeError('SDK_ARGUMENT_BINDING')
+            self._emit_argument(p, arg, identity, library, member, ellipsoid and index == 1)
         expected = True if member in {'Load', 'Save'} else step.get('expect', ...)
         if expected is not ...:
             self.lines.append('\t'.join(('expect', identity, *_literal(result['vt'], expected))))

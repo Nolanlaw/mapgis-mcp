@@ -1,7 +1,9 @@
 """Native annotation data is a length-delimited GBK buffer, not a screenshot."""
 import math,struct
 
-from .core import BridgeError,annotation_text,native_ids,read_native
+from .foundation import BridgeError
+from .io.native import annotation_text, native_ids
+from .snapshot import read_native
 
 
 def prepare_point_text(parameters,reader):

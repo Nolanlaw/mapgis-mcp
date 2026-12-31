@@ -55,6 +55,26 @@ def test_error_envelope_does_not_return_detail_or_cause():
     assert classify_error(sqlite3.OperationalError('database is locked'))['retryable']
 
 
+def test_argument_errors_say_what_to_correct_without_paths_or_values():
+    from pydantic import BaseModel, ConfigDict
+
+    class Arguments(BaseModel):
+        model_config = ConfigDict(extra='forbid')
+        file: str
+        limit: int
+
+    with pytest.raises(ValueError) as caught:
+        Arguments(limit='secret-value', path='secret-path')
+    message = classify_error(caught.value)['message']
+    assert 'file is required' in message and 'path is not a known argument' in message and 'limit input' in message
+    assert 'secret' not in message
+    message = classify_error(BridgeError('FIELD_NAME: must fit the native GBK descriptor'))['message']
+    assert message.endswith('FIELD_NAME: must fit the native GBK descriptor')
+    message = classify_error(BridgeError(r'PLAN_INPUTS: cannot read C:\private\map.wp'))['message']
+    assert message.endswith('PLAN_INPUTS: cannot read') and 'private' not in message
+    assert 'do not expose' not in classify_error(RuntimeError('private: do not expose'))['message']
+
+
 def test_list_reads_config_once_and_never_expands_workflows(tmp_path, monkeypatch):
     config = tmp_path / 'config.local.json'
     config.write_text('{}', encoding='utf-8')
@@ -85,11 +105,19 @@ def test_list_reads_config_once_and_never_expands_workflows(tmp_path, monkeypatc
     ('L2 probe projection block', 'native.l2_probe'), ('MapSuvL67 survey WT header', 'native.survey_wt_normalize'),
     ('ArcGIS Pro GPKG 交接', 'interchange.export'), ('交接包核验 SHA-256', 'interchange.verify'),
     ('MapGIS Provider 探测', 'provider.inspect'),
+    ('检查压盖', 'drc.audit'), ('拓扑检查', 'drc.audit'), ('拓扑', 'topology.build_areas'), ('线转区', 'topology.build_areas'),
+    ('合并图层', 'native.append'), ('花纹', 'style.library'), ('导出shp', 'exchange.vector'),
 ])
 def test_ranked_bilingual_search(query, expected, tmp_path):
     found = find_operations(tmp_path, query, limit=5)
     assert expected in {item['id'] for item in found['operations']}
     assert found['count'] == min(found['total'], 5)
+
+
+def test_a_search_without_matches_says_what_to_do_next(tmp_path):
+    found = find_operations(tmp_path, '天气', limit=5)
+    assert found['operations'] == [] and 'list every operation' in found['note']
+    assert 'note' not in find_operations(tmp_path, '造区', limit=5)
 
 
 def test_limit_module_and_describe_examples(tmp_path):
@@ -113,3 +141,9 @@ def test_example_skeleton_resolves_required_typed_fields():
         '$defs': {'File': {'type': 'object', 'required': ['expected_sha256', 'offset'], 'properties': {
             'expected_sha256': {'type': 'string'}, 'offset': {'type': 'integer', 'minimum': 1}}}}}
     assert example_from_schema(schema) == {'mode': 'read', 'input': {'expected_sha256': 'a' * 64, 'offset': 1}}
+
+
+def test_china_2000_rejection_names_the_missing_option():
+    result = classify_error(BridgeError('UNSUPPORTED_NATIVE_CRS_ENCODING: native readback changes the declared datum'))
+    assert result['error_code'] == 'UNSUPPORTED_NATIVE_CRS_ENCODING'
+    assert '"crs_delivery_mode": "dual_sidecar"' in result['recovery']['hint']

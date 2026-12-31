@@ -6,11 +6,7 @@ The changed table is packed densely, as required by the native structure loader.
 """
 from __future__ import annotations
 
-import datetime
-from decimal import Decimal, InvalidOperation
 import io
-import math
-from pathlib import Path
 import struct
 import re
 import pandas as pd
@@ -19,9 +15,13 @@ from pymapgis import reader as native
 from pymapgis import writer
 
 from .artifacts import begin_bundle, finish_bundle, fail_bundle
-from .core import Bridge, BridgeError, native_ids, read_native, sha
+from .foundation import BridgeError, sha
+from .io.crs_sidecar import rebuild_crs_sidecar_for_output, sidecar_path, write_crs_sidecar
+from .io.native import native_ids
+from .ledger.sqlite_ledger import SQLiteLedger as Bridge
+from .snapshot import read_candidate, read_native
 from .creation import _replace_sections
-from .attribute_codec import MEDIA_TYPES, read_header, decode
+from .attribute_codec import MEDIA_TYPES, read_header, decode, _convert
 
 
 # Reuse the pinned codecs. Native BAS60 needs a declared display width of ten
@@ -44,53 +44,6 @@ def _name(value):
     return value
 
 
-def _convert(value, spec):
-    try:
-        if spec.type_code == 8:
-            if type(value) not in (bool, int) or value not in (False, True):
-                raise ValueError('FIELD_BOOLEAN_REQUIRED: true/false or integer 0/1; no NULL storage')
-            return bytes([int(value)])
-        if spec.type_code in MEDIA_TYPES:
-            from pathlib import PureWindowsPath
-            if not isinstance(value, str) or '\x00' in value or len(value.encode('gbk')) > 255:
-                raise ValueError('FIELD_MULTIMEDIA_REFERENCE: 0..255 GBK bytes required')
-            reference = PureWindowsPath(value)
-            if reference.drive or reference.root or '..' in reference.parts or any(':' in p for p in reference.parts):
-                raise ValueError('FIELD_MULTIMEDIA_REFERENCE: relative local reference without traversal required')
-            if any(PureWindowsPath(p).is_reserved() or p.endswith((' ', '.')) or any(c in p for c in '<>"|?*') for p in reference.parts):
-                raise ValueError('FIELD_MULTIMEDIA_REFERENCE: valid Windows file components required')
-            return value.encode('gbk').ljust(256, b'\0')
-        if spec.type_code == 0:
-            value = '' if value is None else str(value)
-            if '\x00' in value or len(value.encode('gbk')) >= spec.storage:
-                raise ValueError('FIELD_STRING_TRUNCATION')
-        elif spec.type_code in (1, 2, 3):
-            if isinstance(value, bool) or value is None:
-                raise ValueError('FIELD_INTEGER_REQUIRED')
-            number = Decimal(str(value))
-            limits = {1: (0, 255), 2: (-32768, 32767), 3: (-2147483648, 2147483647)}[spec.type_code]
-            if not number.is_finite() or number != number.to_integral_value() or not limits[0] <= number <= limits[1]:
-                raise ValueError('FIELD_CONVERSION_LOSS')
-            value = int(number)
-        elif spec.type_code in (4, 5):
-            if isinstance(value, bool) or value is None or not math.isfinite(float(value)):
-                raise ValueError('FIELD_FINITE_NUMBER_REQUIRED')
-            value = float(value)
-            if spec.type_code == 4 and abs(value) > 3.4028234663852886e38:
-                raise ValueError('FIELD_CONVERSION_LOSS')
-        elif spec.type_code == 6 and isinstance(value, str):
-            value = datetime.date.fromisoformat(value)
-        elif spec.type_code == 7 and isinstance(value, str):
-            value = datetime.time.fromisoformat(value)
-        if spec.type_code == 7 and value is None:
-            raise ValueError('FIELD_TIME_NULL_UNREPRESENTABLE: zero bytes mean midnight, not NULL')
-        if spec.type_code == 7 and value is not None and value.tzinfo is not None:
-            raise ValueError('FIELD_TIMEZONE_UNREPRESENTABLE')
-        return writer._pack_attribute_field(value, spec)
-    except (ValueError, TypeError, OverflowError, InvalidOperation, UnicodeError, AttributeError, struct.error) as exc:
-        raise BridgeError('FIELD_CONVERSION: ' + spec.name + ': ' + str(exc)) from exc
-
-
 def _attribute_table(blob:bytes,sections:list,index:int):
     """Decode an actual signed attribute section, not a metadata-only block."""
     start,size=sections[index]
@@ -105,25 +58,7 @@ def _attribute_table(blob:bytes,sections:list,index:int):
     return {'count':count,'width':width,'fields':fields,'data':data,'descriptors':descriptors}
 
 
-def prepare_attribute_schema(bridge: Bridge, file: str, expected_sha256: str,
-                             fields: list[dict], request_id: str,table:str='primary',
-                             attribute_updates:dict|None=None) -> dict:
-    """A full desired schema: retained/renamed sources, typed additions/conversions.
-
-    Omitting a source field drops it from the new table. Original bytes are
-    retained by the source file and request ledger, not securely erased.
-    Names are GBK, string length is capacity in bytes, numeric narrowing is strict.
-    New fields require an explicit default; no expression evaluation is provided.
-    """
-    path = bridge.owned_path(file)
-    before, reader, sections = read_native(path)
-    if sha(before) != expected_sha256:
-        raise BridgeError('STALE_SOURCE')
-    if not isinstance(fields, list) or not 1 <= len(fields) <= 1000:
-        raise BridgeError('SCHEMA_FIELDS: full desired list of 1..1000 fields required')
-    if table not in {'primary','arc','node'}:raise BridgeError('SCHEMA_ATTRIBUTE_TABLE: primary, arc or node required')
-    if table!='primary' and reader.shapeType!='POLYGON':raise BridgeError('SCHEMA_ATTRIBUTE_TABLE: arc/node require WP')
-    index = native._ATTR_HEADER_INDEX[reader.shapeType] if table=='primary' else {'arc':2,'node':5}[table]
+def _source_table(path, before, reader, sections, table, index, fields):
     start, size = sections[index]
     old = before[start:start + size]
     metadata=_attribute_table(before,sections,index)
@@ -131,8 +66,8 @@ def prepare_attribute_schema(bridge: Bridge, file: str, expected_sha256: str,
         if table=='primary':raise BridgeError('SCHEMA_ATTRIBUTE_TABLE_LAYOUT')
         old=writer._build_attribute_section(pd.DataFrame(),[],{'arc':426,'node':387}[table])
         metadata=_attribute_table(old,[(0,len(old))],0);start=0
-    count,old_length,source_fields=metadata['count'],metadata['width'],metadata['fields']
-    records_start=metadata['data']-start;source_count=count
+    count = metadata['count']
+    records_start=metadata['data']-start
     if table=='primary':active=set(native_ids(reader))
     else:
         from .topology import _wp_arc_records,_wp_nodes
@@ -140,6 +75,11 @@ def prepare_attribute_schema(bridge: Bridge, file: str, expected_sha256: str,
         if max(active,default=0)>=count:
             if any(isinstance(field,dict) and 'source' in field for field in fields):raise BridgeError('SCHEMA_EMPTY_AUXILIARY_TABLE: initialise every field with explicit type/default')
             count=max(active)+1
+    return old, metadata, count, records_start, active
+
+
+def _schema_fields(fields, metadata):
+    source_fields, old_length = metadata['fields'], metadata['width']
     by_name = {f.name: f for f in source_fields}
     raw_descriptors = metadata['descriptors']
     planned, used, new_length = [], set(), 1
@@ -189,6 +129,11 @@ def prepare_attribute_schema(bridge: Bridge, file: str, expected_sha256: str,
         planned.append((field, original, spec, copy_raw))
     if new_length > 32767:
         raise BridgeError('SCHEMA_NATIVE_RECORD_LENGTH')
+    return planned, new_length
+
+
+def _encode_table(old, metadata, table, count, records_start, active, planned, new_length, attribute_updates):
+    source_count, old_length = metadata['count'], metadata['width']
     if attribute_updates is not None and (not isinstance(attribute_updates,dict) or not attribute_updates):raise BridgeError('SCHEMA_ATTRIBUTE_UPDATES: nonempty physical-ID mapping required')
     updates={}
     for identity,values in (attribute_updates or {}).items():
@@ -213,7 +158,7 @@ def prepare_attribute_schema(bridge: Bridge, file: str, expected_sha256: str,
             elif copy_raw:
                 output_record[spec.offset:spec.offset + spec.storage] = record[original.offset:original.offset + spec.storage]
             else:
-                value = decode(record, original) if original is not None else field['default']
+                value = decode(record, original, record_id=rid, origin=metadata['data'] + rid*old_length) if original is not None else field['default']
                 # Slot zero is a dummy; its numeric/date storage is not a data row.
                 encoded = b'\0' * spec.storage if rid == 0 else _convert(value, spec)
                 output_record[spec.offset:spec.offset + spec.storage] = encoded
@@ -221,12 +166,42 @@ def prepare_attribute_schema(bridge: Bridge, file: str, expected_sha256: str,
     header = bytearray(old[:348])
     struct.pack_into('<i', header, 12, 348 + len(descriptors))  # MapGIS record-data offset
     struct.pack_into('<hih', header, 322, len(planned), count, new_length)
-    candidate = _replace_sections(before, sections, {index: bytes(header) + bytes(descriptors) + records})
+    return bytes(header) + bytes(descriptors) + records, updates
+
+
+def prepare_attribute_schema(bridge: Bridge, file: str, expected_sha256: str,
+                             fields: list[dict], request_id: str,table:str='primary',
+                             attribute_updates:dict|None=None) -> dict:
+    """A full desired schema: retained/renamed sources, typed additions/conversions.
+
+    Omitting a source field drops it from the new table. Original bytes are
+    retained by the source file and request ledger, not securely erased.
+    Names are GBK, string length is capacity in bytes, numeric narrowing is strict.
+    New fields require an explicit default; no expression evaluation is provided.
+    """
+    path = bridge.owned_path(file)
+    before, reader, sections = read_native(path)
+    if sha(before) != expected_sha256:
+        raise BridgeError('STALE_SOURCE')
+    if not isinstance(fields, list) or not 1 <= len(fields) <= 1000:
+        raise BridgeError('SCHEMA_FIELDS: full desired list of 1..1000 fields required')
+    if table not in {'primary','arc','node'}:raise BridgeError('SCHEMA_ATTRIBUTE_TABLE: primary, arc or node required')
+    if table!='primary' and reader.shapeType!='POLYGON':raise BridgeError('SCHEMA_ATTRIBUTE_TABLE: arc/node require WP')
+    index = native._ATTR_HEADER_INDEX[reader.shapeType] if table=='primary' else {'arc':2,'node':5}[table]
+    old, metadata, count, records_start, active = _source_table(
+        path, before, reader, sections, table, index, fields)
+    planned, new_length = _schema_fields(fields, metadata)
+    replacement, updates = _encode_table(
+        old, metadata, table, count, records_start, active, planned, new_length, attribute_updates)
+    candidate = _replace_sections(before, sections, {index: replacement})
     payload = {'operation': 'attributes.schema', 'file': str(path), 'expected_sha256': expected_sha256, 'fields': fields}
     if table!='primary':payload['table']=table
     if attribute_updates is not None:payload['attribute_updates']=attribute_updates
-    stage, receipt, fresh = begin_bundle(bridge, payload, request_id,
-        [{'file': str(path), 'sha256': expected_sha256}], path.name)
+    sources = [{'file': str(path), 'sha256': expected_sha256}]
+    side = getattr(reader, '_bridge_sidecar_bytes', None)
+    sources.append({'file': str(sidecar_path(path)), **(
+        {'sha256': sha(side)} if side is not None else {'must_be_absent': True})})
+    stage, receipt, fresh = begin_bundle(bridge, payload, request_id, sources, path.name)
     if not fresh:
         return receipt
     try:
@@ -234,7 +209,10 @@ def prepare_attribute_schema(bridge: Bridge, file: str, expected_sha256: str,
         files.mkdir()
         result = files / path.name
         result.write_bytes(candidate)
-        after, checked, new_sections = read_native(result)
+        if side is not None:
+            contract = rebuild_crs_sidecar_for_output(reader.mapgis_crs_contract, result, sha(candidate))
+            write_crs_sidecar(result, contract, file_bytes=candidate)
+        after, checked, new_sections = read_candidate(result)
         checked_table=_attribute_table(after,new_sections,index)
         if native_ids(reader) != native_ids(checked) or [f.name for f in checked_table['fields']] != [p[2].name for p in planned]:
             raise BridgeError('SCHEMA_READBACK_IDENTITY')

@@ -14,12 +14,13 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt
 import rasterio
 from rasterio.windows import Window
 
+from .foundation import BridgeError, file_sha, json_text, sha
 from .artifacts import begin_bundle, finish_bundle, fail_bundle, reconcile_bundle
-from .core import Bridge, BridgeError, json_text, sha
-from .grid_analysis import _gdal, _LOCK, _linear_scale
+from .ledger.requests import RequestLedger as Bridge
+from .raster_runtime.gdal_runtime import _gdal, _LOCK
+from .terrain_runtime.terrain_metrics import _linear_scale
 from .grid_vectors import _grid_sources
-from .native_raster import _raster_sources, _snapshot_raster
-from .raster import file_sha
+from .raster_runtime.raster_io import _raster_sources, _snapshot_raster
 
 
 class ViewshedParameters(BaseModel):

@@ -3,6 +3,7 @@ import cv2
 import numpy as np
 import pytest
 
+from mapgis_agent import native_plot
 from mapgis_agent.core import Bridge,BridgeError,sha
 from mapgis_agent.plot_export import prepare_plot_export
 
@@ -119,3 +120,21 @@ def test_eps_export_refuses_invalid_format_before_creating_request(tmp_path,para
     eps=tmp_path/'map.eps';digest=sample_eps(eps);bridge=Bridge(tmp_path)
     with pytest.raises(BridgeError):prepare_plot_export(bridge,str(eps),digest,parameters,'invalid')
     with pytest.raises(BridgeError,match='Unknown request_id'):bridge.status('invalid')
+
+
+def test_ghostscript_setting_and_missing_message(tmp_path, monkeypatch):
+    chosen = tmp_path / 'gswin64c.exe'
+    chosen.write_bytes(b'')
+    monkeypatch.setenv('MAPGIS_GHOSTSCRIPT', str(chosen))
+    assert native_plot._ghostscript(tmp_path) == chosen
+    monkeypatch.setenv('MAPGIS_GHOSTSCRIPT', str(tmp_path / 'absent.exe'))
+    with pytest.raises(BridgeError, match='MAPGIS_GHOSTSCRIPT'):
+        native_plot._ghostscript(tmp_path)
+    monkeypatch.delenv('MAPGIS_GHOSTSCRIPT')
+    monkeypatch.setattr(native_plot, '__file__', str(tmp_path / 'a/b/native_plot.py'))
+    monkeypatch.setattr(native_plot, '_installed_ghostscript', lambda: [chosen])
+    assert native_plot._ghostscript(tmp_path) == chosen
+    monkeypatch.setattr(native_plot, '_installed_ghostscript', lambda: [])
+    monkeypatch.setattr(native_plot.shutil, 'which', lambda name: None)
+    with pytest.raises(BridgeError, match='ghostscript.com'):
+        native_plot._ghostscript(tmp_path)

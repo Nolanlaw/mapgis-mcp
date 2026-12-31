@@ -1,13 +1,13 @@
 ---
-name: mapgis-local-agent
+name: mapgis-mcp
 description: Use the MapGIS MCP server for saved WT/WL/WP/MPJ, geologic cartography, native MapGIS 6.7 operation discovery, reproducible MapPlan transactions, DRC, drillhole sections, and GIS interchange. 适用于地质图制图、原生文件、拓扑、图例、分幅、剖面和跨软件成果交接。
 license: Apache-2.0
-compatibility: Requires a configured MapGIS Local Agent v3 MCP server. Licensed native operations require supported Windows x86 MapGIS 6.7 modules running through the isolated host.
+compatibility: Requires the mapgis-mcp server. Licensed native operations require supported Windows x86 MapGIS 6.7 modules running through the isolated host.
 ---
 
-# MapGIS Local Agent
+# MapGIS MCP
 
-Install this file as `mapgis-local-agent/SKILL.md` in the host's skills directory. Connect a local MCP server using `mapgis-agent setup-snippet --client auto --surface hybrid`. In a checkout use `scripts/mapgis_cli.py` with its Python instead of the installed command. Choose a task root and keep inputs and outputs traceable to that root. Use stdio or local Streamable HTTP at `http://127.0.0.1:8765/mcp`.
+Install this file as `mapgis-mcp/SKILL.md` in the host's skills directory. Install and connect the server as described in the [README](https://github.com/Nolanlaw/mapgis-mcp#install): `mapgis-mcp` prints the line for the AI app, and `mapgis-mcp --native` allows native MapGIS 6.7 operations. Choose a task root and keep inputs and outputs traceable to that root. Use stdio or local Streamable HTTP at `http://127.0.0.1:8765/mcp`.
 
 Start with **hybrid (21 tools)**. Call `mapgis_discover` with a geological task or `operation_id`, read the returned schema and `execution_status`, then use the suggested direct tool or `mapgis_execute`. Use `mapgis_inspect` for registered read-only operations. `mapgis_environment` and `mapgis_probe_abi` via the dispatcher establish whether a native route is available. Ask for saved inputs when a route requires an external desktop observation.
 

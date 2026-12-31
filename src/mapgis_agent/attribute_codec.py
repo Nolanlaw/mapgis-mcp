@@ -6,24 +6,32 @@ are references only: reading this module never opens or plays their targets.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import datetime as dt
+from decimal import Decimal, InvalidOperation
 import io
 import math
+import os
 import struct
 
+import geopandas as gpd
 import pandas as pd
-from pymapgis import reader as native
+from pymapgis import reader as native, writer
+
+from .foundation.exceptions import BridgeError
 
 MEDIA_TYPES = {9: 'multimedia_text', 10: 'multimedia_image', 11: 'multimedia_map',
                12: 'multimedia_audio', 13: 'multimedia_video'}
 
 
 def invalid(message):
-    from .core import BridgeError
     raise BridgeError(message)
 
 
+@dataclass(frozen=True)
 class Field(native._Field):
+    storage: int = field(default=0, compare=False)
+
     @property
     def type_name(self):
         return 'boolean' if self.type_code == 8 else MEDIA_TYPES.get(self.type_code, super().type_name)
@@ -55,12 +63,35 @@ def read_header(stream, start):
         minimum = {1: 1, 2: 2, 3: 4, 4: 4, 5: 8, 6: 4, 7: 10, 8: 1}.get(code, 256 if code in MEDIA_TYPES else 1)
         if storage < minimum:
             invalid('ATTRIBUTE_FIELD_STORAGE')
-        fields.append(Field(native._decode_gbk(name), code, offset, length, decimals))
+        if raw[30] & 0x40:  # trailing external database link, outside the value
+            storage -= 2
+        if storage < minimum:
+            invalid('ATTRIBUTE_FIELD_STORAGE')
+        label = decode_text(name, 0, '<descriptor>', stream.tell() - 39)
+        fields.append(Field(label, code, offset, length, decimals, storage))
     return count, width, fields
 
 
-def decode(record, field):
+def decode_text(raw, record_id, name, offset, encoding_policy='strict'):
+    """Decode the entire value before NUL. Never return a valid prefix on error."""
+    if encoding_policy not in ('strict', 'gb18030'):
+        invalid('ATTRIBUTE_ENCODING_POLICY: expected strict or gb18030')
+    value = bytes(raw).partition(b'\0')[0]
+    try:
+        return value.decode('gbk' if encoding_policy == 'strict' else 'gb18030')
+    except UnicodeDecodeError as exc:
+        start = max(0, exc.start - 16)
+        preview = value[start:exc.start + 32].hex()
+        raise BridgeError(f'ATTRIBUTE_ENCODING_ERROR: record={record_id} field={name} '
+                          f'offset={offset + exc.start} raw_hex={preview}') from exc
+
+
+def decode(record, field, *, record_id=0, origin=0, encoding_policy='strict'):
     code, offset = field.type_code, field.offset
+    if code == 0:
+        size = getattr(field, 'storage', 0) or field.length
+        return decode_text(record[offset:offset + size], record_id, field.name,
+                           origin + offset, encoding_policy)
     if code == 8:
         value = record[offset]
         if value not in (0, 1):
@@ -96,7 +127,82 @@ def decode(record, field):
     return native._decode_attribute_field(record, field)
 
 
+def _convert(value, spec):
+    try:
+        if spec.type_code == 8:
+            if type(value) not in (bool, int) or value not in (False, True):
+                raise ValueError('FIELD_BOOLEAN_REQUIRED: true/false or integer 0/1; no NULL storage')
+            return bytes([int(value)])
+        if spec.type_code in MEDIA_TYPES:
+            from pathlib import PureWindowsPath
+            if not isinstance(value, str) or '\x00' in value or len(value.encode('gbk')) > 255:
+                raise ValueError('FIELD_MULTIMEDIA_REFERENCE: 0..255 GBK bytes required')
+            reference = PureWindowsPath(value)
+            if reference.drive or reference.root or '..' in reference.parts or any(':' in p for p in reference.parts):
+                raise ValueError('FIELD_MULTIMEDIA_REFERENCE: relative local reference without traversal required')
+            if any(PureWindowsPath(p).is_reserved() or p.endswith((' ', '.')) or any(c in p for c in '<>"|?*') for p in reference.parts):
+                raise ValueError('FIELD_MULTIMEDIA_REFERENCE: valid Windows file components required')
+            return value.encode('gbk').ljust(256, b'\0')
+        if spec.type_code == 0:
+            value = '' if value is None else str(value)
+            if '\x00' in value or len(value.encode('gbk')) >= spec.storage:
+                raise ValueError('FIELD_STRING_TRUNCATION')
+        elif spec.type_code in (1, 2, 3):
+            if isinstance(value, bool) or value is None:
+                raise ValueError('FIELD_INTEGER_REQUIRED')
+            number = Decimal(str(value))
+            limits = {1: (0, 255), 2: (-32768, 32767), 3: (-2147483648, 2147483647)}[spec.type_code]
+            if not number.is_finite() or number != number.to_integral_value() or not limits[0] <= number <= limits[1]:
+                raise ValueError('FIELD_CONVERSION_LOSS')
+            value = int(number)
+        elif spec.type_code in (4, 5):
+            if isinstance(value, bool) or value is None or not math.isfinite(float(value)):
+                raise ValueError('FIELD_FINITE_NUMBER_REQUIRED')
+            value = float(value)
+            if spec.type_code == 4 and abs(value) > 3.4028234663852886e38:
+                raise ValueError('FIELD_CONVERSION_LOSS')
+        elif spec.type_code == 6 and isinstance(value, str):
+            value = dt.date.fromisoformat(value)
+        elif spec.type_code == 7 and isinstance(value, str):
+            value = dt.time.fromisoformat(value)
+        if spec.type_code == 7 and value is None:
+            raise ValueError('FIELD_TIME_NULL_UNREPRESENTABLE: zero bytes mean midnight, not NULL')
+        if spec.type_code == 7 and value is not None and value.tzinfo is not None:
+            raise ValueError('FIELD_TIMEZONE_UNREPRESENTABLE')
+        return writer._pack_attribute_field(value, spec)
+    except (ValueError, TypeError, OverflowError, InvalidOperation, UnicodeError, AttributeError, struct.error) as exc:
+        raise BridgeError('FIELD_CONVERSION: ' + spec.name + ': ' + str(exc)) from exc
+
+
 class Reader(native.Reader):
+    def __init__(self, filepath, make_valid=True, read_point_params=False, read_graphic_params=False,
+                 *, blob: bytes | None = None, encoding_policy='strict'):
+        if encoding_policy not in ('strict', 'gb18030'):
+            invalid('ATTRIBUTE_ENCODING_POLICY: expected strict or gb18030')
+        self.encoding_policy = encoding_policy
+        if blob is None:
+            super().__init__(filepath, make_valid=make_valid, read_point_params=read_point_params,
+                             read_graphic_params=read_graphic_params)
+            return
+
+        # Mirror the pinned Reader's pre-parse state without reopening the source.
+        self._filepath = os.fspath(filepath)
+        self._make_valid = make_valid
+        self._read_point_params = read_point_params
+        self._read_graphic_params = read_graphic_params
+        self.shapeType = None
+        self.crs = ""
+        self.bbox = None
+        self.fields = []
+        self.data = pd.DataFrame()
+        self.geom = []
+        self.point_params = pd.DataFrame()
+        self.line_params = pd.DataFrame()
+        self.polygon_params = pd.DataFrame()
+        self.geodataframe = gpd.GeoDataFrame()
+        self._polygon_active_ids = []
+        self._parse(io.BytesIO(blob))
+
     def _parse(self, stream):
         # The pinned reader's geometry and topology implementation is reused.
         # Its temporary attribute view uses a known byte placeholder for types
@@ -128,15 +234,22 @@ class Reader(native.Reader):
         self._field_meta['raw_descriptors'] = {f.name: blob[attr + 348 + i * 39:attr + 348 + (i + 1) * 39]
                                                for i, f in enumerate(fields)}
         ids = self._polygon_active_ids if kind == 'POLYGON' else range(1, count)
-        # Only columns requiring the exact decoder are rebuilt. Unchanged
-        # numeric/string dtypes and the existing byte-preserving paths stay intact.
         for f in fields:
-            if f.type_code >= 6:
-                values = []
-                for rid in ids:
-                    active = blob[origin + rid * width] == 1
-                    if kind != 'POLYGON':
-                        active = active and blob[sections[0][0] + rid * (93 if kind == 'POINT' else 57)] == 1
-                    values.append(decode(blob[origin + rid * width:origin + (rid + 1) * width], f) if active else None)
-                self.data[f.name] = pd.Series(values, index=self.data.index, dtype=object)
-        self._build_geodataframe()
+            if f.type_code != 0 and f.type_code < 6:
+                continue
+            values = []
+            for rid in ids:
+                active = blob[origin + rid * width] == 1
+                if kind != 'POLYGON':
+                    active = active and blob[sections[0][0] + rid * (93 if kind == 'POINT' else 57)] == 1
+                pos = origin + rid * width
+                if f.type_code == 0:
+                    value = decode_text(blob[pos + f.offset:pos + f.offset + f.storage],
+                                        rid, f.name, pos + f.offset, self.encoding_policy) if active else ''
+                else:
+                    value = decode(blob[pos:pos + width], f) if active else None
+                values.append(value)
+            self.data[f.name] = pd.Series(values, index=self.data.index, dtype=object if f.type_code else self.data[f.name].dtype)
+        if extended or any(f.type_code == 0 for f in fields):
+            self._build_geodataframe()
+        self.geodataframe.attrs['mapgis_field_meta'] = self._field_meta

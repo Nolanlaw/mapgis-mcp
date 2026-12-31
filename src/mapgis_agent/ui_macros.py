@@ -1,14 +1,14 @@
 """State-verified macros for the existing owned MapGIS private desktop."""
 from __future__ import annotations
 
-import hashlib
 from pathlib import Path
 import re
 import time
 
-from .core import BridgeError, read_native
+from .foundation import BridgeError, file_sha, sha
+from .snapshot import read_native
 from .native_ui_core import digest, save
-from .raster import file_sha
+from .native_ui.session import _relative, run_action
 
 
 OPERATIONS = {'set_text', 'button', 'command', 'set_check', 'select', 'pointer', 'key', 'capture', 'tree_items', 'tree'}
@@ -54,15 +54,21 @@ def _satisfied(snapshot, conditions, before=None):
 
 class VerifiedUIMacroRunner:
     def __init__(self, bridge, session_id, *, control=None):
-        from .private_control import private_control
         self.bridge, self.session_id = bridge, bridge.request_id(session_id)
-        self.control = control or private_control
+        self.control = run_action if control is None else control
+        self.path_resolver = _relative
+
+    @classmethod
+    def with_callbacks(cls, bridge, session_id, *, action_runner, path_resolver):
+        """Bind actions and path validation while preserving the control= API."""
+        runner = cls(bridge, session_id, control=action_runner)
+        runner.path_resolver = path_resolver
+        return runner
 
     def _call(self, verb, **parameters):
         return self.control(self.bridge, verb, session_id=self.session_id, **parameters)
 
     def _files(self, checks):
-        from .private_control import _relative
         if not checks:
             return []
         bindings = self._call('status')['bindings']
@@ -74,7 +80,7 @@ class VerifiedUIMacroRunner:
             if not binding or binding['role'] != 'output':
                 raise BridgeError('UI_MACRO_OUTPUT_BINDING')
             root = self.bridge.destination_path(binding['file'])
-            path = root if 'member' not in item else self.bridge.destination_path(root/_relative(item['member']))
+            path = root if 'member' not in item else self.bridge.destination_path(root/self.path_resolver(item['member']))
             if not path.is_relative_to(root) or item.get('reader') not in (None, 'read_native', 'native_file_info'):
                 raise BridgeError('UI_MACRO_ARTIFACT_PATH')
             result.append((path, item, file_sha(path) if path.is_file() else None))
@@ -88,6 +94,28 @@ class VerifiedUIMacroRunner:
         if 'expected_sha256' in check:
             return after if after == check['expected_sha256'] else None
         return after if after != before else None
+
+    def _before_action(self, sequence, action, rules, timeout):
+        before = self._call('observe', request_id=sequence+'-before')
+        if before.get('state') != 'OBSERVED' or not _satisfied(before['snapshot'], rules):
+            raise BridgeError('UI_MACRO_PRECONDITION')
+        if action.get('operation') != 'set_text' or 'binding' not in action:
+            return before
+
+        # A file chooser can expose the edit control before populating its
+        # directory. Wait for a stable observation before issuing any input.
+        deadline = time.monotonic() + timeout
+        poll = 0
+        while time.monotonic() < deadline:
+            time.sleep(min(.2, max(0, deadline - time.monotonic())))
+            current = self._call('observe', request_id=f'{sequence}-settle-{poll}')
+            if current.get('state') != 'OBSERVED' or not _satisfied(current['snapshot'], rules):
+                raise BridgeError('UI_MACRO_PRECONDITION')
+            if current['snapshot_sha256'] == before['snapshot_sha256']:
+                return current
+            poll += 1
+            before = current
+        raise BridgeError('PRIVATE_UI_OBSERVATION_CHANGED')
 
     def run(self, steps, artifact_checks=(), *, request_id, timeout_seconds=4):
         request_id = self.bridge.request_id(request_id)
@@ -111,7 +139,7 @@ class VerifiedUIMacroRunner:
                 return {**prior, 'state': 'VERIFICATION_FAILED', 'error': 'ARTIFACT_CHANGED'}
             return {**prior, 'reconciled': True}
         output.parent.mkdir(parents=True, exist_ok=True)
-        prefix = 'macro-' + hashlib.sha256(request_id.encode()).hexdigest()[:26]
+        prefix = 'macro-' + sha(request_id.encode())[:26]
         # A retry after process loss reconciles the intent. It never repeats a
         # possibly posted native command with a fresh low-level request ID.
         try:
@@ -133,9 +161,7 @@ class VerifiedUIMacroRunner:
                 if not after_rules and (index != len(steps)-1 or not files):
                     raise BridgeError('POSTED_NOT_COMPLETION_PROOF: each step needs a verified postcondition')
                 sequence = f'{prefix}-{index}'
-                before = self._call('observe', request_id=sequence+'-before')
-                if before.get('state') != 'OBSERVED' or not _satisfied(before['snapshot'], before_rules):
-                    raise BridgeError('UI_MACRO_PRECONDITION')
+                before = self._before_action(sequence, action, before_rules, timeout_seconds)
                 params = dict(action)
                 if 'target' in params:
                     targets = _targets(before['snapshot'], params.pop('target'))

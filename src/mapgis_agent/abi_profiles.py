@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import struct
 
-from .core import BridgeError
+from .foundation import BridgeError
 from .object_store import file_sha256
 
 

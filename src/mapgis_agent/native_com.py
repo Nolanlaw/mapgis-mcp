@@ -7,52 +7,24 @@ Known WP arc/node records follow uniquely checked physical topology maps;
 BAS60 save and independent reopen validate the repaired owned candidate.
 """
 from __future__ import annotations
-import io,json,math,os,re,shutil,struct,uuid
+import io,math,re,shutil,struct,uuid
 from pathlib import Path
-import xml.etree.ElementTree as ET
-import psutil
 from pymapgis import reader as native
-from .artifacts import begin_bundle,finish_bundle,fail_bundle,reconcile_bundle
-from .core import BridgeError,read_native,native_ids,annotation_text,sha,json_text
+from .artifacts import begin_bundle,finish_bundle,fail_bundle
+from .native_business.reconcile_helpers import record_producer, recover_native
+from .foundation import BridgeError, file_sha, json_text, sha
+from .io.native import annotation_text, native_ids
+from .snapshot import read_native
 from .creation import _replace_sections
 from .comparison import _extract_attributes,_extract_style,_diff_dicts
-from .native_backend import backend_configuration,_run_child,_invoke,_validate,completed_native_child,KINDS
+from .native_backend import backend_configuration,_run_child,_invoke,_validate,KINDS
 from .native_paths import NativePathAlias
-from .raster import file_sha
-from .topology import validate_wp_topology,_wp_arc_records,_wp_nodes
+from .native_business.append import finish_native_append, prepare_append
+from .native_business.com_common import _subset_matrix, _table, private_com_runtime
+from .native_business.com_io import _wp_copy_mapping, invoke_com as _invoke_com
+from .topology import validate_wp_topology, _wp_arc_records
 from shapely.affinity import affine_transform
-from shapely import remove_repeated_points,STRtree
-from shapely.geometry import LineString,Point,box
-
-
-def private_com_runtime(program:Path,folder:Path):
-    """Local installed DLL copies only; never package them or register COM."""
-    profile=json.loads(Path(__file__).with_name('data').joinpath('com67-profile.json').read_text(encoding='utf8'))
-    folder.mkdir()
-    namespace='urn:schemas-microsoft-com:asm.v1'
-    ET.register_namespace('',namespace)
-    root=ET.Element('{'+namespace+'}assembly',{'manifestVersion':'1.0'})
-    ET.SubElement(root,'{'+namespace+'}assemblyIdentity',{'name':'Mapgis.Agent.PrivateCom','version':'1.0.0.0','type':'win32','processorArchitecture':'x86'})
-    for item in profile['files']:
-        source=program/item['name'];target=folder/item['name']
-        if not source.is_file() or file_sha(source)!=item['sha256']:raise BridgeError('COM_SDK_BUILD_MISMATCH: '+item['name'])
-        shutil.copyfile(source,target)
-        if file_sha(target)!=item['sha256'] or file_sha(source)!=item['sha256']:raise BridgeError('COM_SDK_COPY_CHANGED')
-        element=ET.SubElement(root,'{'+namespace+'}file',{'name':item['name']})
-        for cls in item['classes']:
-            ET.SubElement(element,'{'+namespace+'}comClass',{'clsid':cls['clsid'],'threadingModel':'Apartment','tlbid':item['typelib'],'description':cls['name']})
-        ET.SubElement(element,'{'+namespace+'}typelib',{'tlbid':item['typelib'],'version':item['version'],'helpdir':''})
-    manifest=folder/'private.manifest';ET.ElementTree(root).write(manifest,encoding='utf-8',xml_declaration=True)
-    return manifest
-
-
-def _table(blob,reader,sections,index=None):
-    index=native._ATTR_HEADER_INDEX[reader.shapeType] if index is None else index
-    start,size=sections[index]
-    count,length,fields=native._read_attribute_header(io.BytesIO(blob),start)
-    data=start+native._attribute_record_origin(blob[start:start+348],size)[0]
-    if count<1 or length<1 or data+count*length>start+size:raise BridgeError('SUBSET_ATTRIBUTE_LAYOUT')
-    return index,start,data,count,length
+from shapely import remove_repeated_points
 
 
 def _restore_primary_attributes(source:Path,candidate:Path,mapping:list[dict]):
@@ -85,87 +57,10 @@ def _wp_subset_mapping(source:Path,candidate:Path,mapping:list[dict],transform=N
     source identity, so coincident arcs never silently exchange attributes.
     Closed native ring arcs may have no endpoint-node identities (both zero).
     """
-    return _wp_copy_mapping(_wp_arc_records(source)[3],candidate,mapping,transform,restore_nodes=restore_nodes)
-
-
-def _wp_copy_mapping(old,candidate,mapping,transform=None,*,restore_nodes=False,node_ids=None,node_count=None,include_unowned=False):
-    """The same geometry/owner/incidence proof also accepts merged source IDs."""
-    _,_,_,new=_wp_arc_records(candidate)
-    regions={m['source_record_id']:m['output_record_id'] for m in mapping}
-    old={i:a for i,a in old.items() if regions.keys() & set(a['owner_region_ids']) or (include_unowned and not a['owner_region_ids'])}
-    identities=list(old);matrix=_subset_matrix(transform) if transform else None
-    expected=[affine_transform(LineString(a['coordinates']),matrix) if matrix else LineString(a['coordinates']) for a in old.values()]
-    tree=STRtree(expected);used=set();arcs=[]
-    for nid,actual in new.items():
-        geometry=LineString(actual['coordinates']);tolerance=max(1.,*(abs(v) for v in geometry.bounds))*128*math.ulp(1.)
-        x0,y0,x1,y1=geometry.bounds;matches=[]
-        for index in tree.query(box(x0-tolerance,y0-tolerance,x1+tolerance,y1+tolerance)):
-            oid=identities[index];owners=sorted(regions[i] for i in old[oid]['owner_region_ids'] if i in regions)
-            if owners!=actual['owner_region_ids']:continue
-            other=expected[index]
-            if other.equals(geometry) or remove_repeated_points(other,tolerance).equals_exact(remove_repeated_points(geometry,tolerance),tolerance=tolerance,normalize=True):matches.append(oid)
-        if len(matches)!=1 or matches[0] in used:raise BridgeError(f'SUBSET_ARC_IDENTITY_AMBIGUOUS: output arc {nid}, matches {matches}')
-        oid=matches[0];used.add(oid)
-        if _diff_dicts(old[oid]['style'],actual['style']):raise BridgeError('SUBSET_ARC_GRAPHIC_PARAMETERS_CHANGED')
-        arcs.append({'source_record_id':oid,'output_record_id':nid})
-    if used!=set(old):raise BridgeError('SUBSET_ARC_IDENTITY_MISSING')
-    assigned={i:a for i,a in old.items() if a['node_ids']!=[0,0]}
-    old_nodes=_wp_nodes(assigned)
-    if node_ids is None:node_ids={identity:i for i,identity in enumerate(sorted(old_nodes),1)}
-    elif set(node_ids)!=set(old_nodes) or len(set(node_ids.values()))!=len(node_ids) or any(v<1 for v in node_ids.values()):raise BridgeError('SUBSET_NODE_IDENTITY_MAP')
-    nodes=[{'source_record_id':old,'output_record_id':new} for old,new in node_ids.items()]
-    endpoint_ids={}
-    for pair in arcs:
-        source_arc=old[pair['source_record_id']];actual=new[pair['output_record_id']]
-        if source_arc['node_ids']==[0,0]:
-            if source_arc['coordinates'][0]!=source_arc['coordinates'][-1]:raise BridgeError('SUBSET_SOURCE_NODE_IDENTITIES_MISSING')
-            endpoint_ids[pair['output_record_id']]=[0,0];continue
-        source_points=[Point(source_arc['coordinates'][i]) for i in (0,-1)]
-        expected=[affine_transform(g,matrix) if matrix else g for g in source_points]
-        output=[Point(actual['coordinates'][i]) for i in (0,-1)]
-        tolerance=max(1.,*(abs(v) for g in expected for v in g.coords[0]))*128*math.ulp(1.)
-        forward=all(a.equals_exact(b,tolerance=tolerance) for a,b in zip(expected,output))
-        backward=all(a.equals_exact(b,tolerance=tolerance) for a,b in zip(expected,reversed(output)))
-        if not(forward or backward) or (forward and backward and len(set(source_arc['node_ids']))>1):raise BridgeError('SUBSET_NODE_IDENTITY_AMBIGUOUS: arc endpoints')
-        values=source_arc['node_ids'] if forward else list(reversed(source_arc['node_ids']))
-        endpoint_ids[pair['output_record_id']]=[node_ids[i] for i in values]
-    if restore_nodes:_restore_subset_nodes(candidate,endpoint_ids,len(node_ids) if node_count is None else node_count)
-    else:
-        if any(new[aid]['node_ids']!=ids for aid,ids in endpoint_ids.items()):raise BridgeError('SUBSET_NODE_IDENTITY_CHANGED')
-        # Incidence is checked from the assigned output topology, independently
-        # of the source-to-output endpoint assignment above.
-        actual_nodes=_wp_nodes({i:a for i,a in new.items() if a['node_ids']!=[0,0]})
-        arc_ids={m['source_record_id']:m['output_record_id'] for m in arcs}
-        for old_id,new_id in node_ids.items():
-            if set(actual_nodes[new_id]['incident_arc_ids'])!={arc_ids[i] for i in old_nodes[old_id]['incident_arc_ids']}:raise BridgeError('SUBSET_NODE_INCIDENCE_CHANGED')
-    return {'arc_mapping':arcs,'node_mapping':nodes}
-
-
-def _restore_subset_nodes(candidate:Path,endpoints:dict,count:int):
-    """Supply the pinned WP node prefix and endpoint IDs omitted by CopyList."""
-    blob,reader,sections=read_native(candidate);arc_index=bytearray(blob[sections[0][0]:sum(sections[0])])
-    topology=bytearray(blob[sections[3][0]:sum(sections[3])]);coordinates=blob[sections[1][0]:sum(sections[1])]
-    regions=bytearray(blob[sections[8][0]:sum(sections[8])])
-    if count>65535:raise BridgeError('SUBSET_NODE_TABLE_LIMIT: verified 16-bit node prefix exceeded')
-    stored={i:struct.unpack_from('<2i',arc_index,i*57+10) for i in range(1,len(arc_index)//57)}
-    if set(endpoints)!={i for i in stored if arc_index[i*57]}:raise BridgeError('SUBSET_NODE_ARC_LAYOUT')
-    first=min((offset for count,offset in stored.values() if count),default=2)
-    prefix=coordinates[:first]
-    if prefix[:2]!=b'\0\0' or len(prefix)%4!=2 or any(struct.unpack_from('<2H',prefix,i)!=(0,(i-2)//4+1) for i in range(2,len(prefix),4)):
-        raise BridgeError('SUBSET_NODE_PREFIX_LAYOUT')
-    replacement=struct.pack('<H',0)+b''.join(struct.pack('<2H',0,i) for i in range(1,count+1));delta=len(replacement)-first
-    for aid,ids in endpoints.items():
-        struct.pack_into('<2i',topology,aid*24,*ids)
-    for aid,(points,offset) in stored.items():
-        if points:
-            if offset<first:raise BridgeError('SUBSET_NODE_ARC_OFFSET')
-            struct.pack_into('<i',arc_index,aid*57+14,offset+delta)
-    for identity in range(1,len(regions)//40):
-        if not struct.unpack_from('<i',regions,identity*40+1)[0]:continue
-        offset=struct.unpack_from('<i',regions,identity*40+5)[0]
-        if offset<first:raise BridgeError('SUBSET_NODE_REGION_WALK_OFFSET')
-        struct.pack_into('<i',regions,identity*40+5,offset+delta)
-    candidate.write_bytes(_replace_sections(blob,sections,{0:arc_index,1:replacement+coordinates[first:],3:topology,8:regions}))
+    blob, _, sections, arcs = _wp_arc_records(source)
+    for aid, record in arcs.items():
+        record['owner_sides'] = struct.unpack_from('<2i', blob, sections[3][0] + aid * 24 + 8)
+    return _wp_copy_mapping(arcs, candidate, mapping, transform, restore_nodes=restore_nodes)
 
 
 def _wp_subset_attributes(source:Path,candidate:Path,mapping:list[dict],transform=None,*,restore=False):
@@ -212,17 +107,6 @@ def subset_transform(parameters):
     return {k:list(v) if isinstance(v,list) else v for k,v in parameters.items()}
 
 
-def _subset_matrix(parameters):
-    result=[1.,0.,0.,1.,0.,0.];angle=math.radians(parameters['rotation_degrees']);co,si=math.cos(angle),math.sin(angle)
-    sx,sy=parameters['scale'];dx,dy=parameters['translation']
-    matrices={'scale':[sx,0,0,sy,0,0],'rotate':[co,-si,si,co,0,0],'translate':[1,0,0,1,dx,dy]}
-    for key in parameters['order']:
-        a,b,d,e,x,y=matrices[key];c,f,g,h,u,v=result
-        result=[a*c+b*g,a*f+b*h,d*c+e*g,d*f+e*h,a*u+b*v+x,d*u+e*v+y]
-    if any(not math.isfinite(v) for v in result):raise BridgeError('SUBSET_TRANSFORM_MATRIX_RANGE')
-    return result
-
-
 def _check_subset(source:Path,candidate:Path,mapping:list[dict],transform=None):
     a,b,sa=read_native(source);c,d,sd=read_native(candidate)
     original_ids,actual_ids=native_ids(b),native_ids(d)
@@ -263,18 +147,15 @@ def _check_subset(source:Path,candidate:Path,mapping:list[dict],transform=None):
 
 
 def invoke_com(root,folder,runtime,operation,source_name,target_name,control_name,label):
-    exe,bas=backend_configuration(Path(root))
-    with NativePathAlias(runtime,record_folder=folder) as library,NativePathAlias(folder) as data:
-        return _run_child([str(exe),'com',str(bas),str(library.path/'private.manifest'),operation,
-            str(data.path/source_name),'-' if target_name=='-' else str(data.path/target_name),
-            '-' if control_name=='-' else str(data.path/control_name)],folder,label)
+    return _invoke_com(root, folder, runtime, operation, source_name, target_name, control_name,
+                       label, alias_type=NativePathAlias, run_child=_run_child)
 
 
 def prepare_native_subset(bridge,file,expected_sha256,record_ids,template,request_id,transform=None,target=None):
     if target is not None:
         if transform is not None:raise BridgeError('APPEND_TRANSFORM: first create an explicitly transformed selection, then append it')
-        from .native_append import prepare_native_append
-        return prepare_native_append(bridge,file,expected_sha256,record_ids,template,request_id,target)
+        return prepare_append(bridge, file, expected_sha256, record_ids, template, request_id, target,
+                              finish=finish_native_append)
     source=Path(file).resolve(strict=True);blob,reader,sections=read_native(source)
     if sha(blob)!=expected_sha256:raise BridgeError('STALE_SOURCE')
     active=set(native_ids(reader))
@@ -297,7 +178,7 @@ def prepare_native_subset(bridge,file,expected_sha256,record_ids,template,reques
     stage,receipt,created=begin_bundle(bridge,payload,request_id,[{'file':str(source),'sha256':expected_sha256}],template['name'])
     if not created:return receipt
     try:
-        owner=psutil.Process();(stage/'producer.json').write_text(json_text({'pid':os.getpid(),'start':owner.create_time(),'executable':owner.exe()}),encoding='utf8')
+        record_producer(stage)
         runtime=stage/'sdk-runtime';private_com_runtime(bas.parent,runtime)
         folder=stage/'native';folder.mkdir();suffix=source.suffix.lower();(folder/('input'+suffix)).write_bytes(blob)
         (folder/'input.json').write_text(json_text({'suffix':suffix}),encoding='utf8')
@@ -346,15 +227,5 @@ def finish_native_subset(bridge,request_id,stage,payload,execution,events,recove
 
 
 def reconcile_native_subset(bridge,request_id):
-    with bridge.connect() as db:row=db.execute('SELECT * FROM commands WHERE id=?',(request_id,)).fetchone()
-    if row is None:raise BridgeError('Unknown request_id')
-    receipt=bridge._receipt(row);stage=Path(receipt['stage'])
-    if row['state'] not in {'RUNNING','FAILED'} or (stage/'complete.json').is_file():return reconcile_bundle(bridge,request_id)
-    owner=json.loads((stage/'producer.json').read_text(encoding='utf8'))
-    try:
-        process=psutil.Process(owner['pid'])
-        if abs(process.create_time()-owner['start'])<.01 and process.exe()==owner['executable']:raise BridgeError('ARTIFACT_PRODUCER_RUNNING')
-    except psutil.NoSuchProcess:pass
-    completed=completed_native_child(stage/'native','native-com.json')
-    if completed is None:raise BridgeError('ARTIFACT_INCOMPLETE: no selection copy was replayed')
-    return finish_native_subset(bridge,request_id,stage,receipt['payload'],*completed,recovered=True)
+    return recover_native(bridge, request_id, finish_native_subset,
+                          'no selection copy was replayed')

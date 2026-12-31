@@ -2,7 +2,7 @@
 from abc import ABC, abstractmethod
 from pathlib import Path
 
-from ..core import BridgeError
+from ..foundation import BridgeError
 
 
 class MapGISProvider(ABC):
@@ -52,6 +52,6 @@ class ProviderRegistry:
 
 
 def operation_backend(op_id):
-    from ..operations import _catalog
+    from ..operations import _BY_ID
 
-    return next((entry['execution'] for entry in _catalog() if entry['id'] == op_id), {})
+    return dict(_BY_ID.get(op_id, {}).get('execution', {}))

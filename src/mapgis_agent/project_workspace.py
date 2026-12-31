@@ -13,7 +13,11 @@ import sqlite3
 from pathlib import Path
 import threading
 
-from .core import Bridge,BridgeError,json_text,native_ids,read_native,sha
+from .core import Bridge
+from .foundation import BridgeError, file_sha, json_text, sha
+from .io.native import native_ids
+from .snapshot import read_native, read_snapshot
+from .io.crs_sidecar import rebuild_crs_sidecar_for_output, write_crs_sidecar
 from .artifacts import reconcile_bundle
 from .native_project import native_project_info,prepare_project_edit,_environment
 from .workspace import NativeWorkspaces
@@ -78,6 +82,8 @@ class ProjectWorkspaces:
             item=dict(layer)
             if layer['kind'] in (0,1,2):
                 identity=self._buffer_id(state,layer['index'])
+                source = read_snapshot(layer['file'], expected_sha256=layer['sha256'])
+                item['crs_sidecar_sha256'] = source.sidecar_sha256
                 current=self.buffers.execute('open',identity,{'source':layer['file'],'expected_sha256':layer['sha256']})
                 if current['state']=='LOST':current=self.buffers.execute('recover',identity,{},current['revision'])
                 if current['state']=='CLOSED':raise BridgeError('PROJECT_SESSION_BUFFER_CLOSED')
@@ -125,6 +131,25 @@ class ProjectWorkspaces:
         self._store(state,previous)
         return result
 
+    def _replacement(self, layer, current):
+        """Bind the original CRS only to a verified checkpoint owned by this buffer."""
+        checkpoint = self.bridge.owned_path(current['checkpoint'])
+        digest = current['checkpoint_sha256']
+        if not checkpoint.is_relative_to(self.buffers._folder(layer['workspace_id'])):
+            raise BridgeError('PROJECT_LAYER_CHECKPOINT_SCOPE')
+        source = read_snapshot(layer['file'], expected_sha256=layer['sha256'])
+        if source.sidecar_sha256 != layer.get('crs_sidecar_sha256', source.sidecar_sha256):
+            raise BridgeError('STALE_SOURCE: project layer CRS changed')
+        if source.sidecar_sha256 is not None:
+            # NativeWorkspaces persists raw WT/WL/WP bytes only. Its verified
+            # geometry edits preserve the drawing frame. Never rewrite an
+            # existing companion or infer one for an external replacement.
+            saved = read_snapshot(checkpoint, expected_sha256=digest)
+            if saved.sidecar_sha256 is None:
+                contract = rebuild_crs_sidecar_for_output(source.crs_contract, checkpoint, digest)
+                write_crs_sidecar(checkpoint, contract, file_bytes=saved.blob)
+        return {'file': str(checkpoint), 'expected_sha256': digest}
+
     def _resume(self,state,previous):
         pending=state['pending'];parameters=pending['parameters']
         if pending['action']=='edit':
@@ -144,7 +169,7 @@ class ProjectWorkspaces:
                 if layer.get('workspace_id'):
                     current=self.buffers.execute('status',layer['workspace_id'],{})
                     if current['revision']!=layer['buffer_revision'] or current['pending_request']:raise BridgeError('PROJECT_LAYER_REVISION_CHANGED')
-                    choice['replacement']={'file':current['checkpoint'],'expected_sha256':current['checkpoint_sha256']}
+                    choice['replacement'] = self._replacement(layer, current)
                 plan.append(choice)
             project=state['saved_project']
             prepared=prepare_project_edit(self.bridge,project['file'],project['sha256'],plan,pending['native_request'],environment=state['environment'])
@@ -156,67 +181,178 @@ class ProjectWorkspaces:
         self._rebind(state,pending['result'])
         return self._commit(state,previous)
 
+    def _open(self, workspace_id, parameters):
+        if set(parameters)!={'file','expected_sha256'}:raise BridgeError('PROJECT_SESSION_SOURCE')
+        source=self.bridge.owned_path(parameters['file']);binding={'file':str(source),'sha256':parameters['expected_sha256']}
+        with self.bridge.connect() as db:exists=db.execute('SELECT 1 FROM project_workspaces WHERE id=?',(workspace_id,)).fetchone()
+        if exists:
+            state,previous=self._read(workspace_id)
+            if state['opened_source']!=binding:raise BridgeError('PROJECT_SESSION_ID_CONFLICT')
+            return self._public(state)
+        info=native_project_info(self.bridge.root,str(source),binding['sha256'])
+        state={'id':workspace_id,'state':'OPENING','revision':0,'generation':0,'opened_source':binding,
+               'saved_project':binding,'selection':{},'saved_selection':{},'layers':info['layers'],
+               'saved_settings':self._settings(info['layers']),'environment':info['environment'],
+               'saved_environment':info['environment'],'pending':None,'requests':{}}
+        previous=self._store(state)
+        state['layers']=self._open_buffers(state,info);state['saved_settings']=self._settings(state['layers']);state['state']='OPEN'
+        self._store(state,previous);return self._public(state)
+
+    def _recover(self, state, previous):
+        workspace_id = state['id']
+        if state.get('pending'):
+            pending_id=state['pending']['id']
+            try:return self._resume(state,previous)
+            except BridgeError as exc:
+                state,previous=self._read(workspace_id);pending=state['pending']
+                if pending is None or pending['id']!=pending_id:raise
+                # A verified published bundle must finish rebinding.
+                # Earlier failures leave the last complete native
+                # checkpoints intact and permit a new request ID.
+                if pending.get('result'):raise
+                for layer in state['layers']:
+                    if layer.get('workspace_id'):
+                        current=self.buffers.execute('status',layer['workspace_id'],{})
+                        if current['state']=='LOST' or current['pending_request']:
+                            current=self.buffers.execute('recover',layer['workspace_id'],{},current['revision'])
+                        layer['buffer_revision']=current['revision']
+                state['requests'][pending['id']]={'hash':pending['hash'],'failure':str(exc)}
+                state['pending']=None;state['revision']+=1;self._prune_selection(state);self._store(state,previous)
+                return self._public(state)|{'failed_request':pending['id'],'recovery':'last_complete_buffers_and_last_published_project','failure':str(exc)}
+        if state['state'] in ('CLOSED','OPENING'):
+            if state['state']=='CLOSED':
+                info=native_project_info(self.bridge.root,state['saved_project']['file'],state['saved_project']['sha256']);state['generation']+=1
+            else:
+                if file_sha(state['saved_project']['file'])!=state['saved_project']['sha256']:raise BridgeError('STALE_SOURCE')
+                info={'layers':state['layers']}
+            state['layers']=self._open_buffers(state,info);state['selection']=state['saved_selection'];state['saved_settings']=self._settings(state['layers'])
+        else:
+            for layer in state['layers']:
+                if layer.get('workspace_id'):
+                    current=self.buffers.execute('status',layer['workspace_id'],{})
+                    recovered=self.buffers.execute('recover',layer['workspace_id'],{},current['revision'])
+                    layer['buffer_revision']=recovered['revision']
+            self._prune_selection(state)
+        state['state']='OPEN';state['revision']+=1;self._store(state,previous);return self._public(state)
+
+    def _close(self, state, previous, parameters):
+        if state['state'] == 'OPENING' and parameters.get('discard') is True:
+            if set(parameters)!={'discard'}:raise BridgeError('PROJECT_SESSION_PARAMETERS')
+            for layer in state['layers']:
+                if layer['kind'] not in (0,1,2):continue
+                identity=self._buffer_id(state,layer['index'])
+                if (self.buffers._folder(identity)/'state.json').is_file():layer['workspace_id']=identity
+            self._close_buffers(state['layers']);state['state']='CLOSED';state['revision']+=1
+            self._store(state,previous);return self._public(state)
+        if state['state'] != 'OPEN':
+            raise BridgeError('PROJECT_SESSION_NOT_OPEN')
+        if set(parameters)-{'discard'} or ('discard' in parameters and type(parameters['discard']) is not bool):raise BridgeError('PROJECT_SESSION_PARAMETERS')
+        if self._public(state)['dirty'] and not parameters.get('discard'):raise BridgeError('PROJECT_SESSION_DIRTY')
+        self._close_buffers(state['layers']);state['state']='CLOSED';state['revision']+=1
+        # Closed state represents the last published project, including
+        # layer settings/selection when unsaved work was discarded.
+        state['selection']=state['saved_selection']
+        state['environment']=state['saved_environment']
+        for layer,settings in zip(state['layers'],state['saved_settings']):layer['state'],layer['display_limits']=settings[1:]
+        self._store(state,previous);return self._public(state)
+
+    def _select(self, state, parameters):
+        if set(parameters)!={'mode','layers'} or parameters['mode'] not in ('replace','add','remove','intersect','xor') or not isinstance(parameters['layers'],list):
+            raise BridgeError('PROJECT_SELECTION_PARAMETERS')
+        chosen={};seen=set()
+        for selection in parameters['layers']:
+            if not isinstance(selection,dict) or not {'index','record_ids'}<=set(selection) or set(selection)-{'index','record_ids','expected_checkpoint_sha256'}:raise BridgeError('PROJECT_SELECTION_PARAMETERS')
+            index=selection['index'];ids=selection['record_ids']
+            if type(index) is not int or not 1<=index<=len(state['layers']) or index in seen:raise BridgeError('PROJECT_LAYER_INDEX')
+            seen.add(index);layer=state['layers'][index-1]
+            if not layer.get('workspace_id') or layer['state']==0:raise BridgeError('PROJECT_SELECTION_LAYER')
+            current=self.buffers.execute('status',layer['workspace_id'],{})
+            if ('expected_checkpoint_sha256' in selection
+                    and selection['expected_checkpoint_sha256']!=current['checkpoint_sha256']):raise BridgeError('PROJECT_SELECTION_STALE: query snapshot differs from current layer buffer')
+            active=set(native_ids(read_native(Path(current['checkpoint']))[1]))
+            if not isinstance(ids,list) or any(type(i) is not int for i in ids) or len(ids)!=len(set(ids)) or not set(ids)<=active:
+                raise BridgeError('PROJECT_SELECTION_IDS')
+            chosen[str(index)]=set(ids)
+        old={key:set(value) for key,value in state['selection'].items()};mode=parameters['mode']
+        if mode=='replace':combined=chosen
+        else:
+            combined={}
+            for key in old.keys()|chosen.keys():
+                a,b=old.get(key,set()),chosen.get(key,set())
+                combined[key]={'add':a|b,'remove':a-b,'intersect':a&b,'xor':a^b}[mode]
+        state['selection']={key:sorted(value) for key,value in combined.items() if value}
+
+    @staticmethod
+    def _set_layer(state, parameters, index, layer):
+        if not {'state','display_limits'}.intersection(parameters) or set(parameters)-{'index','state','display_limits'}:raise BridgeError('PROJECT_LAYER_PARAMETERS')
+        value=parameters.get('state',layer['state']);limits=parameters.get('display_limits',layer['display_limits'])
+        if type(value) is not int or not 0<=value<=(1 if layer['kind']==11 else 3):raise BridgeError('PROJECT_NATIVE_STATE')
+        if not isinstance(limits,list) or len(limits)!=2 or any(type(x) not in (int,float) or not math.isfinite(x) for x in limits) or limits[1]>0 and limits[0]>limits[1]:raise BridgeError('PROJECT_DISPLAY_LIMITS')
+        if value==3:
+            for sibling in state['layers']:
+                if sibling['kind']==layer['kind'] and sibling['state']==3:sibling['state']=2
+        layer.update(state=value,display_limits=limits)
+        if value==0:state['selection'].pop(str(index),None)
+
+    def _prepare_edit(self, state, parameters, index, layer, pending):
+        if set(parameters)-{'index','operation','parameters','use_selection'} or not {'operation','parameters'}<=set(parameters):raise BridgeError('PROJECT_EDIT_PARAMETERS')
+        if not layer.get('workspace_id') or layer['state']<2:raise BridgeError('PROJECT_LAYER_NOT_EDITABLE')
+        if 'use_selection' in parameters and type(parameters['use_selection']) is not bool:raise BridgeError('PROJECT_EDIT_PARAMETERS')
+        if not isinstance(parameters['parameters'],dict):raise BridgeError('PROJECT_EDIT_PARAMETERS')
+        edit=dict(parameters['parameters']);operation=parameters['operation']
+        if parameters.get('use_selection'):
+            selected=set(state['selection'].get(str(index),[]))
+            if not selected:raise BridgeError('PROJECT_SELECTION_EMPTY')
+            if operation=='feature.delete':
+                if edit:raise BridgeError('PROJECT_SELECTION_DELETE_PARAMETERS: use an empty parameter object')
+                edit={'record_ids':sorted(selected)}
+            elif operation in ('point.move','line.replace'):
+                if not {u.get('record_id') for u in edit.get('updates',[])}<=selected:raise BridgeError('PROJECT_SELECTION_BINDING')
+            else:raise BridgeError('PROJECT_SELECTION_BINDING: arc/node edits use their explicit topology IDs')
+        current=self.buffers.execute('status',layer['workspace_id'],{})
+        if current['revision']!=layer['buffer_revision'] or current['pending_request'] or current['state']!='OPEN':raise BridgeError('PROJECT_LAYER_REVISION_CHANGED: recover first')
+        _parameters(operation,edit,read_native(Path(current['checkpoint']))[1],Path(current['checkpoint']))
+        pending.update(edit_parameters=edit,buffer_revision=layer['buffer_revision'])
+
+    def _change(self, state, previous, action, parameters, request_id, fingerprint):
+        workspace_id = state['id']
+        pending={'id':request_id,'hash':fingerprint,'revision':state['revision'],'action':action,'parameters':parameters,
+                 'native_request':'ps-'+sha(json_text([workspace_id,request_id,action]).encode())[:28]}
+        if action=='save':
+            if parameters:raise BridgeError('PROJECT_SESSION_PARAMETERS')
+        elif action=='set_environment':
+            if not parameters:raise BridgeError('PROJECT_ENVIRONMENT_PARAMETERS')
+            state['environment']=_environment(parameters,state['environment'])
+        elif action=='select':
+            self._select(state, parameters)
+        else:
+            index=parameters.get('index')
+            if type(index) is not int or not 1<=index<=len(state['layers']):raise BridgeError('PROJECT_LAYER_INDEX')
+            layer=state['layers'][index-1]
+            if action=='set_layer':
+                self._set_layer(state, parameters, index, layer)
+            else:
+                self._prepare_edit(state, parameters, index, layer, pending)
+        state['pending']=pending
+        if action in ('select','set_layer','set_environment'):return self._commit(state,previous)
+        previous=self._store(state,previous)
+        return self._resume(state,previous)
+
     def execute(self,action:str,workspace_id:str,parameters:dict,expected_revision:int|None=None,request_id:str|None=None):
         with self.lock:
             self.bridge.request_id(workspace_id)
             if not isinstance(parameters,dict):raise BridgeError('PROJECT_SESSION_PARAMETERS')
             if action=='open':
-                if set(parameters)!={'file','expected_sha256'}:raise BridgeError('PROJECT_SESSION_SOURCE')
-                source=self.bridge.owned_path(parameters['file']);binding={'file':str(source),'sha256':parameters['expected_sha256']}
-                with self.bridge.connect() as db:exists=db.execute('SELECT 1 FROM project_workspaces WHERE id=?',(workspace_id,)).fetchone()
-                if exists:
-                    state,previous=self._read(workspace_id)
-                    if state['opened_source']!=binding:raise BridgeError('PROJECT_SESSION_ID_CONFLICT')
-                    return self._public(state)
-                info=native_project_info(self.bridge.root,str(source),binding['sha256'])
-                state={'id':workspace_id,'state':'OPENING','revision':0,'generation':0,'opened_source':binding,
-                       'saved_project':binding,'selection':{},'saved_selection':{},'layers':info['layers'],
-                       'saved_settings':self._settings(info['layers']),'environment':info['environment'],
-                       'saved_environment':info['environment'],'pending':None,'requests':{}}
-                previous=self._store(state)
-                state['layers']=self._open_buffers(state,info);state['saved_settings']=self._settings(state['layers']);state['state']='OPEN'
-                self._store(state,previous);return self._public(state)
+                return self._open(workspace_id, parameters)
             state,previous=self._read(workspace_id)
             if action=='status':
                 if parameters:raise BridgeError('PROJECT_SESSION_PARAMETERS')
                 return self._public(state)
             if action=='recover':
                 if parameters or type(expected_revision) is not int or expected_revision!=state['revision']:raise BridgeError('PROJECT_SESSION_REVISION')
-                if state.get('pending'):
-                    pending_id=state['pending']['id']
-                    try:return self._resume(state,previous)
-                    except BridgeError as exc:
-                        state,previous=self._read(workspace_id);pending=state['pending']
-                        if pending is None or pending['id']!=pending_id:raise
-                        # A verified published bundle must finish rebinding.
-                        # Earlier failures leave the last complete native
-                        # checkpoints intact and permit a new request ID.
-                        if pending.get('result'):raise
-                        for layer in state['layers']:
-                            if layer.get('workspace_id'):
-                                current=self.buffers.execute('status',layer['workspace_id'],{})
-                                if current['state']=='LOST' or current['pending_request']:
-                                    current=self.buffers.execute('recover',layer['workspace_id'],{},current['revision'])
-                                layer['buffer_revision']=current['revision']
-                        state['requests'][pending['id']]={'hash':pending['hash'],'failure':str(exc)}
-                        state['pending']=None;state['revision']+=1;self._prune_selection(state);self._store(state,previous)
-                        return self._public(state)|{'failed_request':pending['id'],'recovery':'last_complete_buffers_and_last_published_project','failure':str(exc)}
-                if state['state'] in ('CLOSED','OPENING'):
-                    if state['state']=='CLOSED':
-                        info=native_project_info(self.bridge.root,state['saved_project']['file'],state['saved_project']['sha256']);state['generation']+=1
-                    else:
-                        if sha(Path(state['saved_project']['file']).read_bytes())!=state['saved_project']['sha256']:raise BridgeError('STALE_SOURCE')
-                        info={'layers':state['layers']}
-                    state['layers']=self._open_buffers(state,info);state['selection']=state['saved_selection'];state['saved_settings']=self._settings(state['layers'])
-                else:
-                    for layer in state['layers']:
-                        if layer.get('workspace_id'):
-                            current=self.buffers.execute('status',layer['workspace_id'],{})
-                            recovered=self.buffers.execute('recover',layer['workspace_id'],{},current['revision'])
-                            layer['buffer_revision']=recovered['revision']
-                    self._prune_selection(state)
-                state['state']='OPEN';state['revision']+=1;self._store(state,previous);return self._public(state)
-            if action in ('edit','save','select','set_layer','set_environment'):
+                return self._recover(state, previous)
+            mutation = action in ('edit', 'save', 'select', 'set_layer', 'set_environment')
+            if mutation:
                 request_id=self.bridge.request_id(request_id)
                 fingerprint=sha(json_text({'action':action,'parameters':parameters,'revision':expected_revision}).encode())
                 old=state['requests'].get(request_id)
@@ -226,92 +362,10 @@ class ProjectWorkspaces:
                     return old['receipt']|{'reconciled_existing_request':True,'current_workspace':self._public(state)}
             if state.get('pending'):raise BridgeError('PROJECT_SESSION_PENDING: recover the durable pending request')
             if type(expected_revision) is not int or expected_revision!=state['revision']:raise BridgeError('PROJECT_SESSION_REVISION')
-            if state['state']=='OPENING' and action=='close' and parameters.get('discard') is True:
-                if set(parameters)!={'discard'}:raise BridgeError('PROJECT_SESSION_PARAMETERS')
-                for layer in state['layers']:
-                    if layer['kind'] not in (0,1,2):continue
-                    identity=self._buffer_id(state,layer['index'])
-                    if (self.buffers._folder(identity)/'state.json').is_file():layer['workspace_id']=identity
-                self._close_buffers(state['layers']);state['state']='CLOSED';state['revision']+=1
-                self._store(state,previous);return self._public(state)
-            if state['state']!='OPEN':raise BridgeError('PROJECT_SESSION_NOT_OPEN')
-            if action=='close':
-                if set(parameters)-{'discard'} or ('discard' in parameters and type(parameters['discard']) is not bool):raise BridgeError('PROJECT_SESSION_PARAMETERS')
-                if self._public(state)['dirty'] and not parameters.get('discard'):raise BridgeError('PROJECT_SESSION_DIRTY')
-                self._close_buffers(state['layers']);state['state']='CLOSED';state['revision']+=1
-                # Closed state represents the last published project, including
-                # layer settings/selection when unsaved work was discarded.
-                state['selection']=state['saved_selection']
-                state['environment']=state['saved_environment']
-                for layer,settings in zip(state['layers'],state['saved_settings']):layer['state'],layer['display_limits']=settings[1:]
-                self._store(state,previous);return self._public(state)
-            if action not in ('edit','save','select','set_layer','set_environment'):raise BridgeError('PROJECT_SESSION_ACTION')
-            pending={'id':request_id,'hash':fingerprint,'revision':state['revision'],'action':action,'parameters':parameters,
-                     'native_request':'ps-'+sha(json_text([workspace_id,request_id,action]).encode())[:28]}
-            if action=='save':
-                if parameters:raise BridgeError('PROJECT_SESSION_PARAMETERS')
-            elif action=='set_environment':
-                if not parameters:raise BridgeError('PROJECT_ENVIRONMENT_PARAMETERS')
-                state['environment']=_environment(parameters,state['environment'])
-            elif action=='select':
-                if set(parameters)!={'mode','layers'} or parameters['mode'] not in ('replace','add','remove','intersect','xor') or not isinstance(parameters['layers'],list):
-                    raise BridgeError('PROJECT_SELECTION_PARAMETERS')
-                chosen={};seen=set()
-                for selection in parameters['layers']:
-                    if not isinstance(selection,dict) or not {'index','record_ids'}<=set(selection) or set(selection)-{'index','record_ids','expected_checkpoint_sha256'}:raise BridgeError('PROJECT_SELECTION_PARAMETERS')
-                    index=selection['index'];ids=selection['record_ids']
-                    if type(index) is not int or not 1<=index<=len(state['layers']) or index in seen:raise BridgeError('PROJECT_LAYER_INDEX')
-                    seen.add(index);layer=state['layers'][index-1]
-                    if not layer.get('workspace_id') or layer['state']==0:raise BridgeError('PROJECT_SELECTION_LAYER')
-                    current=self.buffers.execute('status',layer['workspace_id'],{})
-                    if ('expected_checkpoint_sha256' in selection
-                            and selection['expected_checkpoint_sha256']!=current['checkpoint_sha256']):raise BridgeError('PROJECT_SELECTION_STALE: query snapshot differs from current layer buffer')
-                    active=set(native_ids(read_native(Path(current['checkpoint']))[1]))
-                    if not isinstance(ids,list) or any(type(i) is not int for i in ids) or len(ids)!=len(set(ids)) or not set(ids)<=active:
-                        raise BridgeError('PROJECT_SELECTION_IDS')
-                    chosen[str(index)]=set(ids)
-                old={key:set(value) for key,value in state['selection'].items()};mode=parameters['mode']
-                if mode=='replace':combined=chosen
-                else:
-                    combined={}
-                    for key in old.keys()|chosen.keys():
-                        a,b=old.get(key,set()),chosen.get(key,set())
-                        combined[key]={'add':a|b,'remove':a-b,'intersect':a&b,'xor':a^b}[mode]
-                state['selection']={key:sorted(value) for key,value in combined.items() if value}
-            else:
-                index=parameters.get('index')
-                if type(index) is not int or not 1<=index<=len(state['layers']):raise BridgeError('PROJECT_LAYER_INDEX')
-                layer=state['layers'][index-1]
-                if action=='set_layer':
-                    if not {'state','display_limits'}.intersection(parameters) or set(parameters)-{'index','state','display_limits'}:raise BridgeError('PROJECT_LAYER_PARAMETERS')
-                    value=parameters.get('state',layer['state']);limits=parameters.get('display_limits',layer['display_limits'])
-                    if type(value) is not int or not 0<=value<=(1 if layer['kind']==11 else 3):raise BridgeError('PROJECT_NATIVE_STATE')
-                    if not isinstance(limits,list) or len(limits)!=2 or any(type(x) not in (int,float) or not math.isfinite(x) for x in limits) or limits[1]>0 and limits[0]>limits[1]:raise BridgeError('PROJECT_DISPLAY_LIMITS')
-                    if value==3:
-                        for sibling in state['layers']:
-                            if sibling['kind']==layer['kind'] and sibling['state']==3:sibling['state']=2
-                    layer.update(state=value,display_limits=limits)
-                    if value==0:state['selection'].pop(str(index),None)
-                else:
-                    if set(parameters)-{'index','operation','parameters','use_selection'} or not {'operation','parameters'}<=set(parameters):raise BridgeError('PROJECT_EDIT_PARAMETERS')
-                    if not layer.get('workspace_id') or layer['state']<2:raise BridgeError('PROJECT_LAYER_NOT_EDITABLE')
-                    if 'use_selection' in parameters and type(parameters['use_selection']) is not bool:raise BridgeError('PROJECT_EDIT_PARAMETERS')
-                    if not isinstance(parameters['parameters'],dict):raise BridgeError('PROJECT_EDIT_PARAMETERS')
-                    edit=dict(parameters['parameters']);operation=parameters['operation']
-                    if parameters.get('use_selection'):
-                        selected=set(state['selection'].get(str(index),[]))
-                        if not selected:raise BridgeError('PROJECT_SELECTION_EMPTY')
-                        if operation=='feature.delete':
-                            if edit:raise BridgeError('PROJECT_SELECTION_DELETE_PARAMETERS: use an empty parameter object')
-                            edit={'record_ids':sorted(selected)}
-                        elif operation in ('point.move','line.replace'):
-                            if not {u.get('record_id') for u in edit.get('updates',[])}<=selected:raise BridgeError('PROJECT_SELECTION_BINDING')
-                        else:raise BridgeError('PROJECT_SELECTION_BINDING: arc/node edits use their explicit topology IDs')
-                    current=self.buffers.execute('status',layer['workspace_id'],{})
-                    if current['revision']!=layer['buffer_revision'] or current['pending_request'] or current['state']!='OPEN':raise BridgeError('PROJECT_LAYER_REVISION_CHANGED: recover first')
-                    _parameters(operation,edit,read_native(Path(current['checkpoint']))[1],Path(current['checkpoint']))
-                    pending.update(edit_parameters=edit,buffer_revision=layer['buffer_revision'])
-            state['pending']=pending
-            if action in ('select','set_layer','set_environment'):return self._commit(state,previous)
-            previous=self._store(state,previous)
-            return self._resume(state,previous)
+            if action == 'close':
+                return self._close(state, previous, parameters)
+            if state['state'] != 'OPEN':
+                raise BridgeError('PROJECT_SESSION_NOT_OPEN')
+            if not mutation:
+                raise BridgeError('PROJECT_SESSION_ACTION')
+            return self._change(state, previous, action, parameters, request_id, fingerprint)

@@ -5,8 +5,10 @@ from pathlib import Path
 from typing import Literal
 from pydantic import BaseModel,ConfigDict,Field
 from pymapgis.reader import _read_crs
-from .core import BridgeError,read_native,native_ids,sha,json_text
-from .raster import explicit_crs,file_sha
+from .foundation import BridgeError, file_sha, sha, strict_json_text as json_text
+from .io.crs_sidecar import explicit_crs
+from .io.native import native_ids
+from .snapshot import read_native
 
 class LineOverlayInput(BaseModel):
     model_config=ConfigDict(extra='forbid',strict=True)

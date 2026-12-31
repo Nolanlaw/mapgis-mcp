@@ -5,15 +5,14 @@ from collections import Counter
 import csv
 from decimal import Decimal,DecimalException,InvalidOperation
 import math
-from pathlib import Path
 import re
 from typing import Literal
 
 from openpyxl import load_workbook
 from pydantic import BaseModel,ConfigDict,Field,StrictBool,StrictFloat,model_validator
 
+from .foundation import BridgeError, json_text
 from .artifacts import begin_bundle,finish_bundle,fail_bundle
-from .core import BridgeError,json_text
 from .geochemistry_statistics import _write_workbook
 from .tables import read_table
 
@@ -96,6 +95,52 @@ def _convert(value,ratio):
     return result
 
 
+def _parse_result(raw, qualifier, spec, issues):
+    qstate=None
+    if qualifier not in (None,''):
+        qstate=spec.qualifier_states.get(str(qualifier).strip())
+        if qstate is None:issues.append('unknown_qualifier')
+    token=raw.strip() if isinstance(raw,str) else None
+    tstate=spec.token_states.get(token)
+    numeric=_number(raw,spec.numeric_strings);operator=None
+    match=RESULT.fullmatch(raw) if isinstance(raw,str) and spec.numeric_strings else None
+    if match:operator=match[1];numeric=Decimal(match[2])
+    inline=('left' if operator in ('<','<=','≤') else 'right') if operator else None
+    if qstate is not None and ((inline is not None and qstate!=inline) or (tstate is not None and qstate!=tstate)):
+        issues.append('qualifier_conflict')
+    state=qstate or tstate or inline or ('missing' if raw is None else 'blank' if token=='' else 'measured' if numeric is not None else 'invalid')
+    return state, numeric, operator, inline
+
+
+def _validate_assay_table(path, table, columns, rows, p):
+    fields=[*p.id_fields,*p.batch_fields,*(p.coordinate_fields or [])]
+    for s in p.analytes:fields.extend([s.value_field,*[getattr(s,n) for n in ('unit_field','qualifier_field','detection_limit_field','quantitation_limit_field','upper_limit_field') if getattr(s,n)]])
+    if (not set(fields)<=set(columns) or len(set(p.id_fields))!=len(p.id_fields)
+        or len(set(p.batch_fields))!=len(p.batch_fields) or len({s.name for s in p.analytes})!=len(p.analytes)
+        or any(c.startswith('_A') for c in columns)):raise BridgeError('ASSAY_FIELDS: existing unique fields and unused _A prefix required')
+    if len(rows)*len(p.analytes)>500000:raise BridgeError('ASSAY_PAIR_LIMIT')
+    book=load_workbook(path,read_only=True,data_only=False,keep_links=False)
+    try:
+        sheet=book[table['sheet']];sheet.reset_dimensions()
+        if any(cell.data_type=='f' for row in sheet for cell in row):raise BridgeError('ASSAY_FORMULA: freeze literal results, preserve original formulas separately')
+    finally:book.close()
+
+
+def _sample_metadata(row, p, key, counts, batches):
+    ids=[row[f] for f in p.id_fields];batch=[row[f] for f in p.batch_fields]
+    common=[]
+    if any(v is None or type(v) not in (str,int,float) or isinstance(v,str) and not v.strip() for v in ids):common.append('missing_sample_key')
+    batch_complete=bool(batch) and all(v is not None and type(v) in (str,int,float) and (not isinstance(v,str) or bool(v.strip())) for v in batch)
+    if not batch_complete:common.append('missing_batch_metadata')
+    if counts[key]>1:common.append('duplicate_sample_key')
+    coordinates=[row[f] for f in p.coordinate_fields] if p.coordinate_fields else ['', '']
+    if p.coordinate_fields and any(type(v) not in (int,float) for v in coordinates):common.append('invalid_coordinate')
+    bkey=json_text(batch)
+    if bkey not in batches:batches[bkey]={'id':f'B{len(batches)+1:04d}','values':dict(zip(p.batch_fields,batch)),'metadata_complete':batch_complete,'rows':0,'counts':Counter()}
+    summary=batches[bkey];summary['rows']+=1
+    return ids, bkey, coordinates, common, summary
+
+
 def _measurement(row,spec):
     raw=row[spec.value_field];unit=row.get(spec.unit_field) if spec.unit_field else spec.input_unit
     qualifier=row.get(spec.qualifier_field) if spec.qualifier_field else None
@@ -115,19 +160,7 @@ def _measurement(row,spec):
         bounds[name]=parsed
         try:result[name]=_convert(parsed,ratio)
         except (ValueError,OverflowError):issues.append('numeric_range')
-    qstate=None
-    if qualifier not in (None,''):
-        qstate=spec.qualifier_states.get(str(qualifier).strip())
-        if qstate is None:issues.append('unknown_qualifier')
-    token=raw.strip() if isinstance(raw,str) else None
-    tstate=spec.token_states.get(token)
-    numeric=_number(raw,spec.numeric_strings);operator=None
-    match=RESULT.fullmatch(raw) if isinstance(raw,str) and spec.numeric_strings else None
-    if match:operator=match[1];numeric=Decimal(match[2])
-    inline=('left' if operator in ('<','<=','≤') else 'right') if operator else None
-    if qstate is not None and ((inline is not None and qstate!=inline) or (tstate is not None and qstate!=tstate)):
-        issues.append('qualifier_conflict')
-    state=qstate or tstate or inline or ('missing' if raw is None else 'blank' if token=='' else 'measured' if numeric is not None else 'invalid')
+    state, numeric, operator, inline = _parse_result(raw, qualifier, spec, issues)
     result['state']=state
     try:
         result['reported_value']=_convert(numeric,ratio)
@@ -168,34 +201,14 @@ def _text(m):
 def prepare_assay_qa(bridge,file,expected_sha256,parameters,request_id):
     p=parameters if isinstance(parameters,AssayQAParameters) else AssayQAParameters.model_validate(parameters)
     path,table=read_table(file,expected_sha256,p.sheet);columns=table['columns'];rows=table['rows'];physical=table['worksheet_rows']
-    fields=[*p.id_fields,*p.batch_fields,*(p.coordinate_fields or [])]
-    for s in p.analytes:fields.extend([s.value_field,*[getattr(s,n) for n in ('unit_field','qualifier_field','detection_limit_field','quantitation_limit_field','upper_limit_field') if getattr(s,n)]])
-    if (not set(fields)<=set(columns) or len(set(p.id_fields))!=len(p.id_fields)
-        or len(set(p.batch_fields))!=len(p.batch_fields) or len({s.name for s in p.analytes})!=len(p.analytes)
-        or any(c.startswith('_A') for c in columns)):raise BridgeError('ASSAY_FIELDS: existing unique fields and unused _A prefix required')
-    if len(rows)*len(p.analytes)>500000:raise BridgeError('ASSAY_PAIR_LIMIT')
-    book=load_workbook(path,read_only=True,data_only=False,keep_links=False)
-    try:
-        sheet=book[table['sheet']];sheet.reset_dimensions()
-        if any(cell.data_type=='f' for row in sheet for cell in row):raise BridgeError('ASSAY_FORMULA: freeze literal results, preserve original formulas separately')
-    finally:book.close()
+    _validate_assay_table(path, table, columns, rows, p)
     records=[dict(zip(columns,row)) for row in rows]
     keys=[json_text([r[f] for f in [*p.id_fields,*p.batch_fields]]) for r in records];counts=Counter(keys)
     measurements=[];issues=[];wide=[columns+['_A_ROW',*[f'_A{i}_{n}' for i in range(1,len(p.analytes)+1) for n in ('VALUE','STATE','QA','UNIT')]]]
     maps=[['SAMPLE','BATCH','X','Y',*[f'A{i}_{n}' for i in range(1,len(p.analytes)+1) for n in ('NAME','STATE','VALUE','QA','UNIT')]]]
     batches={}
     for number,row,key,values in zip(physical,records,keys,rows):
-        ids=[row[f] for f in p.id_fields];batch=[row[f] for f in p.batch_fields]
-        common=[]
-        if any(v is None or type(v) not in (str,int,float) or isinstance(v,str) and not v.strip() for v in ids):common.append('missing_sample_key')
-        batch_complete=bool(batch) and all(v is not None and type(v) in (str,int,float) and (not isinstance(v,str) or bool(v.strip())) for v in batch)
-        if not batch_complete:common.append('missing_batch_metadata')
-        if counts[key]>1:common.append('duplicate_sample_key')
-        coordinates=[row[f] for f in p.coordinate_fields] if p.coordinate_fields else ['', '']
-        if p.coordinate_fields and any(type(v) not in (int,float) for v in coordinates):common.append('invalid_coordinate')
-        bkey=json_text(batch)
-        if bkey not in batches:batches[bkey]={'id':f'B{len(batches)+1:04d}','values':dict(zip(p.batch_fields,batch)),'metadata_complete':batch_complete,'rows':0,'counts':Counter()}
-        summary=batches[bkey];summary['rows']+=1
+        ids, bkey, coordinates, common, summary = _sample_metadata(row, p, key, counts, batches)
         w=[*values,number];mp=[json_text(ids),bkey,*coordinates]
         for index,spec in enumerate(p.analytes,1):
             m,flags=_measurement(row,spec);flags=list(dict.fromkeys([*common,*flags]))

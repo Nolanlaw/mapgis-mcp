@@ -1,7 +1,7 @@
 """Explicit edits on a bound dense native TIN, saved to a new native branch."""
 from __future__ import annotations
 
-import json,math,os,shutil,struct,uuid
+import math,os,shutil,struct,uuid
 from pathlib import Path
 import numpy as np
 import psutil
@@ -9,12 +9,11 @@ from pydantic import BaseModel,ConfigDict,StrictFloat,StrictInt
 from shapely.geometry import LineString,MultiPoint,Polygon
 from shapely.ops import unary_union
 
+from .foundation import BridgeError, file_sha, json_text
 from .artifacts import begin_bundle,finish_bundle,fail_bundle
-from .core import BridgeError,json_text
 from .native_backend import backend_configuration,_run_child
 from .native_paths import NativePathAlias
-from .native_tin import POINT,TRIANGLE,_tin_frame,_read_native,_model,_measure
-from .raster import file_sha
+from .terrain_runtime.tin_codec import tin_path, POINT,TRIANGLE,_tin_frame,_read_native,_model,_measure
 
 
 class TinNodeUpdate(BaseModel):
@@ -48,19 +47,59 @@ def _constraints(frame,xyz):
     return result
 
 
+def _update_nodes(out, operation, p, n):
+    fields={'node_id','z'} if operation=='node.height' else {'node_id','x','y'}
+    if set(p)!={'updates'} or not isinstance(p['updates'],list) or not p['updates'] or any(not isinstance(v,dict) or set(v)!=fields for v in p['updates']):raise BridgeError('TIN_NODE_UPDATES')
+    ids=_ids([u['node_id'] for u in p['updates']],n,'TIN_NODE_UPDATES')
+    for index,update in zip(ids,p['updates']):
+        for key in fields-{'node_id'}:
+            v=update[key]
+            if type(v) not in (int,float) or not math.isfinite(v):raise BridgeError('TIN_NODE_VALUE')
+            out[index,{'x':0,'y':1,'z':2}[key]]=v
+    rebuild=operation=='node.move'
+    return rebuild
+
+
+def _flip_edge(xyz, faces, edges, constraints, triangles, p):
+    n = len(xyz)
+    if set(p)!={'nodes'}:raise BridgeError('TIN_EDGE_PARAMETERS')
+    edge=tuple(sorted(_ids(p['nodes'],n,'TIN_EDGE_NODES')))
+    if len(edge)!=2 or edge not in edges or len(edges[edge])!=2:raise BridgeError('TIN_INTERIOR_EDGE_REQUIRED')
+    line=LineString(xyz[list(edge),:2])
+    if any(LineString(xyz[list(c),:2]).covers(line) for c in constraints):raise BridgeError('TIN_CONSTRAINED_EDGE: remove its constraint explicitly before exchange')
+    a,b=edges[edge];opposite=[next(int(v) for v in faces[i] if v not in edge) for i in [a,b]]
+    if tuple(sorted(opposite)) in edges:raise BridgeError('TIN_EDGE_ALREADY_PRESENT')
+    quad=MultiPoint(xyz[list(edge)+opposite,:2]).convex_hull
+    old=unary_union([Polygon(xyz[faces[i],:2]) for i in [a,b]])
+    if not math.isclose(quad.area,old.area,rel_tol=1e-12,abs_tol=1e-10) or len(quad.exterior.coords)!=5:raise BridgeError('TIN_NONCONVEX_EDGE: exchange would leave the original two-face domain')
+    for index,row in zip([a,b],[[opposite[0],opposite[1],edge[0]],[opposite[1],opposite[0],edge[1]]]):
+        coordinates=xyz[row,:2];u=coordinates[1]-coordinates[0];v=coordinates[2]-coordinates[0]
+        if u[0]*v[1]-u[1]*v[0]<0:row=[row[0],row[2],row[1]]
+        triangles[index]=row
+
+
+def _validate_constraints(out, constraints):
+    if len(set(map(tuple,out[:,:2])))!=len(out):raise BridgeError('TIN_DUPLICATE_VERTICES')
+    if np.linalg.matrix_rank(out[:,:2]-out[0,:2])<2:raise BridgeError('COLLINEAR_INPUT')
+    if np.any(np.abs(out[:,2])>=3.4e18):raise BridgeError('TIN_NODE_VALUE')
+    normalized=[tuple(sorted(e)) for e in constraints]
+    if len(set(normalized))!=len(normalized):raise BridgeError('TIN_DUPLICATE_CONSTRAINT')
+    lines=[LineString(out[list(e),:2]) for e in constraints];by_xy=set(map(tuple,out[:,:2]))
+    from shapely import STRtree
+    tree=STRtree(lines) if lines else None
+    for i,line in enumerate(lines):
+        for j in tree.query(line,predicate='intersects'):
+            if j<=i:continue
+            intersection=line.intersection(lines[int(j)])
+            if intersection.geom_type!='Point':raise BridgeError('TIN_CONSTRAINT_OVERLAP')
+            if tuple(intersection.coords[0]) not in by_xy:raise BridgeError('TIN_CONSTRAINT_INTERSECTION: split crossings at an existing elevation node')
+
+
 def _change(xyz,faces,edges,frame,operation,parameters):
     p=parameters;n=len(xyz);out=xyz.copy();triangles=faces.copy();constraints=_constraints(frame,xyz)
     mapping={str(i+1):i+1 for i in range(n)};rebuild=False
     if operation in {'node.height','node.move'}:
-        fields={'node_id','z'} if operation=='node.height' else {'node_id','x','y'}
-        if set(p)!={'updates'} or not isinstance(p['updates'],list) or not p['updates'] or any(not isinstance(v,dict) or set(v)!=fields for v in p['updates']):raise BridgeError('TIN_NODE_UPDATES')
-        ids=_ids([u['node_id'] for u in p['updates']],n,'TIN_NODE_UPDATES')
-        for index,update in zip(ids,p['updates']):
-            for key in fields-{'node_id'}:
-                v=update[key]
-                if type(v) not in (int,float) or not math.isfinite(v):raise BridgeError('TIN_NODE_VALUE')
-                out[index,{'x':0,'y':1,'z':2}[key]]=v
-        rebuild=operation=='node.move'
+        rebuild = _update_nodes(out, operation, p, n)
     elif operation=='node.insert':
         if set(p)!={'points'} or not isinstance(p['points'],list) or not p['points'] or n+len(p['points'])>100000:raise BridgeError('TIN_INSERT_POINTS')
         if any(not isinstance(row,list) or len(row)!=3 or any(type(v) not in (int,float) or not math.isfinite(v) for v in row) for row in p['points']):raise BridgeError('TIN_INSERT_XYZ')
@@ -77,35 +116,9 @@ def _change(xyz,faces,edges,frame,operation,parameters):
         if set(p)!={'edges'} or not isinstance(p['edges'],list) or len(p['edges'])>300000 or any(not isinstance(pair,list) or len(pair)!=2 for pair in p['edges']):raise BridgeError('TIN_EDIT_CONSTRAINTS')
         constraints=[tuple(_ids(pair,n,'TIN_EDIT_CONSTRAINTS')) for pair in p['edges']];rebuild=True
     elif operation=='edge.flip':
-        if set(p)!={'nodes'}:raise BridgeError('TIN_EDGE_PARAMETERS')
-        edge=tuple(sorted(_ids(p['nodes'],n,'TIN_EDGE_NODES')))
-        if len(edge)!=2 or edge not in edges or len(edges[edge])!=2:raise BridgeError('TIN_INTERIOR_EDGE_REQUIRED')
-        line=LineString(xyz[list(edge),:2])
-        if any(LineString(xyz[list(c),:2]).covers(line) for c in constraints):raise BridgeError('TIN_CONSTRAINED_EDGE: remove its constraint explicitly before exchange')
-        a,b=edges[edge];opposite=[next(int(v) for v in faces[i] if v not in edge) for i in [a,b]]
-        if tuple(sorted(opposite)) in edges:raise BridgeError('TIN_EDGE_ALREADY_PRESENT')
-        quad=MultiPoint(xyz[list(edge)+opposite,:2]).convex_hull
-        old=unary_union([Polygon(xyz[faces[i],:2]) for i in [a,b]])
-        if not math.isclose(quad.area,old.area,rel_tol=1e-12,abs_tol=1e-10) or len(quad.exterior.coords)!=5:raise BridgeError('TIN_NONCONVEX_EDGE: exchange would leave the original two-face domain')
-        for index,row in zip([a,b],[[opposite[0],opposite[1],edge[0]],[opposite[1],opposite[0],edge[1]]]):
-            coordinates=xyz[row,:2];u=coordinates[1]-coordinates[0];v=coordinates[2]-coordinates[0]
-            if u[0]*v[1]-u[1]*v[0]<0:row=[row[0],row[2],row[1]]
-            triangles[index]=row
+        _flip_edge(xyz, faces, edges, constraints, triangles, p)
     else:raise BridgeError('TIN_EDIT_OPERATION')
-    if len(set(map(tuple,out[:,:2])))!=len(out):raise BridgeError('TIN_DUPLICATE_VERTICES')
-    if np.linalg.matrix_rank(out[:,:2]-out[0,:2])<2:raise BridgeError('COLLINEAR_INPUT')
-    if np.any(np.abs(out[:,2])>=3.4e18):raise BridgeError('TIN_NODE_VALUE')
-    normalized=[tuple(sorted(e)) for e in constraints]
-    if len(set(normalized))!=len(normalized):raise BridgeError('TIN_DUPLICATE_CONSTRAINT')
-    lines=[LineString(out[list(e),:2]) for e in constraints];by_xy=set(map(tuple,out[:,:2]))
-    from shapely import STRtree
-    tree=STRtree(lines) if lines else None
-    for i,line in enumerate(lines):
-        for j in tree.query(line,predicate='intersects'):
-            if j<=i:continue
-            intersection=line.intersection(lines[int(j)])
-            if intersection.geom_type!='Point':raise BridgeError('TIN_CONSTRAINT_OVERLAP')
-            if tuple(intersection.coords[0]) not in by_xy:raise BridgeError('TIN_CONSTRAINT_INTERSECTION: split crossings at an existing elevation node')
+    _validate_constraints(out, constraints)
     return out,triangles,constraints,mapping,rebuild
 
 
@@ -183,6 +196,6 @@ def prepare_tin_edit(bridge,file,expected_sha256,operation,parameters,template,r
         else:control=native/'model.bin';mode='tin.write';_transport(control,xyz,faces)
         with NativePathAlias(native) as alias:
             execution,events=_run_child([str(executable),'terrain',mode,str(bas.parent/'W60_Tin.dll'),
-                str(alias.path/control.name),str(alias.path/'model.tin')],native,'native-tin.json')
+                tin_path(alias, control.name),tin_path(alias, 'model.tin')],native,'native-tin.json')
         return finish_tin_edit(bridge,request_id,stage,payload,execution,events,expected=expected)
     except Exception as exc:fail_bundle(bridge,request_id,exc);raise

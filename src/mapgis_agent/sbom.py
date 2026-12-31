@@ -19,11 +19,11 @@ from packaging.licenses import InvalidLicenseExpression, canonicalize_license_ex
 from packaging.utils import canonicalize_name
 
 
-EXCLUDED_DISTRIBUTIONS = frozenset({'mapgis-local-agent', 'pefile'})
+EXCLUDED_DISTRIBUTIONS = frozenset({'mapgis-mcp', 'pefile'})
 CORE_EXCLUDES = frozenset({'llvmlite', 'numba', 'pyflwdir', 'opencv-python-headless',
                            'opencv-python', 'opencv-contrib-python', 'opencv-contrib-python-headless'})
 ROOT_ID = 'SPDXRef-MapGIS-Local-Agent'
-REPOSITORY = 'https://github.com/Nolanlaw/mapgis-local-agent'
+REPOSITORY = 'https://github.com/Nolanlaw/mapgis-mcp'
 GENERATOR = 'Tool: mapgis-agent-sbom'
 
 _LICENSE_HEADERS = {
@@ -262,7 +262,7 @@ def generate_sbom(root: Path, *, distributions: Iterable[metadata.Distribution] 
 
     created = _timestamp()
     document = {'spdxVersion': 'SPDX-2.3', 'dataLicense': 'CC0-1.0', 'SPDXID': 'SPDXRef-DOCUMENT',
-                'name': f'MapGIS Local Agent {version} {profile}', 'documentNamespace': f'{REPOSITORY}/spdx/{version}/{uuid4()}',
+                'name': f'MapGIS MCP {version} {profile}', 'documentNamespace': f'{REPOSITORY}/spdx/{version}/{uuid4()}',
                 'creationInfo': {'created': created, 'creators': [GENERATOR]}, 'documentDescribes': [ROOT_ID],
                 'packages': packages, 'relationships': relationships}
     if companion is not None:

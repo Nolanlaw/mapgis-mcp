@@ -1,6 +1,6 @@
 """Bounded image analysis using existing SciPy/NumPy; no desktop or source writes."""
 from __future__ import annotations
-import json,math
+import json
 from pathlib import Path
 from typing import Literal
 import numpy as np
@@ -11,7 +11,7 @@ from scipy import ndimage
 from scipy.cluster.vq import kmeans2,vq,ClusterError
 
 from .artifacts import begin_bundle,finish_bundle,fail_bundle
-from .core import BridgeError,json_text
+from .foundation import BridgeError, strict_json_text as json_text
 from .native_raster import _raster_sources,_snapshot_raster,raster_info,_native_mask_profile
 from .raster_isodata import IsodataParameters,cluster_image
 

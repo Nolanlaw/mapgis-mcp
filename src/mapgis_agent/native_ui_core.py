@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import ctypes as ct
 from ctypes import wintypes as wt
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -17,6 +16,12 @@ import subprocess
 import sys
 import time
 import uuid
+
+# The launcher also runs this file directly with --child in the portable build.
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from mapgis_agent.foundation.digests import file_sha256, sha
 
 
 def encoded(value):
@@ -28,12 +33,11 @@ def encoded(value):
 
 
 def digest(value):
-    return hashlib.sha256(encoded(value).encode('utf8')).hexdigest()
+    return sha(encoded(value).encode('utf8'))
 
 
 def file_sha(path):
-    with Path(path).open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
+    return file_sha256(path)
 
 
 def display_text(value):
@@ -112,7 +116,7 @@ class NativeUIClient:
         if not isinstance(request_id, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,99}', request_id):
             raise ValueError('PRIVATE_UI_REQUEST_ID')
         body = {'id': request_id, 'action': action, 'token': token, 'parameters': parameters or {}}
-        key = hashlib.sha256(request_id.encode()).hexdigest()[:32]
+        key = sha(request_id.encode())[:32]
         path = self.folder/'requests'/(key+'.json'); response = self.folder/'requests'/(key+'.response.json')
         if path.exists():
             if json.loads(path.read_text(encoding='utf8')) != body:
@@ -145,7 +149,7 @@ class NativeUIClient:
         return self.request(request_id, 'observe')
 
     def close(self, request_id, *, discard=False):
-        aborted = self.folder/('discard-'+hashlib.sha256(request_id.encode()).hexdigest()[:32]+'.json')
+        aborted = self.folder/('discard-'+sha(request_id.encode())[:32]+'.json')
         if discard and aborted.is_file():
             prior = json.loads(aborted.read_text(encoding='utf8'))
             if prior.get('state') == 'CLOSED': return prior
@@ -194,24 +198,7 @@ class NativeUIClient:
             if len(argv)<3 or argv[-2]!='--child' or Path(argv[-1]).resolve()!=self.folder:
                 raise ValueError('PRIVATE_UI_DISCARD_HELPER_IDENTITY')
         if matches(app):
-            if file_sha(app['executable']) != spec['sha256']: raise ValueError('PRIVATE_UI_DISCARD_BUILD')
-            kernel=ct.WinDLL('kernel32',use_last_error=True)
-            kernel.OpenJobObjectW.argtypes=[wt.DWORD,wt.BOOL,wt.LPCWSTR];kernel.OpenJobObjectW.restype=wt.HANDLE
-            kernel.OpenProcess.argtypes=[wt.DWORD,wt.BOOL,wt.DWORD];kernel.OpenProcess.restype=wt.HANDLE
-            kernel.IsProcessInJob.argtypes=[wt.HANDLE,wt.HANDLE,ct.POINTER(wt.BOOL)];kernel.IsProcessInJob.restype=wt.BOOL
-            kernel.TerminateJobObject.argtypes=[wt.HANDLE,wt.UINT];kernel.TerminateJobObject.restype=wt.BOOL
-            kernel.CloseHandle.argtypes=[wt.HANDLE]
-            job=kernel.OpenJobObjectW(0xC,False,'MapGISNativeUI_'+spec['session'])
-            process=kernel.OpenProcess(0x1000,False,app['pid'])
-            try:
-                owned=wt.BOOL()
-                if not job or not process or not kernel.IsProcessInJob(process,job,ct.byref(owned)) or not owned.value:
-                    raise ValueError('PRIVATE_UI_DISCARD_JOB_IDENTITY')
-                save(aborted,{'state':'DISCARD_REQUESTED','request_id':request_id,'application':app,'helper':helper,'normal_close':result})
-                if not kernel.TerminateJobObject(job,0): raise RuntimeError('PRIVATE_UI_DISCARD_JOB_FAILED')
-            finally:
-                if process:kernel.CloseHandle(process)
-                if job:kernel.CloseHandle(job)
+            _discard_application(app, helper, spec, aborted, request_id, result)
         deadline=time.monotonic()+8
         def still_running():return matches(app)or matches(helper)or matches(launcher)or any(matches(info)for info in startup_helpers)
         while still_running()and time.monotonic()<deadline:time.sleep(.05)
@@ -224,6 +211,28 @@ class NativeUIClient:
             save(self.folder/'status.json',status|{'state':'CLOSED','reason':'explicit_owned_discard',
                 'startup_helpers':startup_helpers})
         return result
+
+
+def _discard_application(app, helper, spec, aborted, request_id, result):
+    """Terminate only after verifying the pinned executable and private job."""
+    if file_sha(app['executable']) != spec['sha256']: raise ValueError('PRIVATE_UI_DISCARD_BUILD')
+    kernel=ct.WinDLL('kernel32',use_last_error=True)
+    kernel.OpenJobObjectW.argtypes=[wt.DWORD,wt.BOOL,wt.LPCWSTR];kernel.OpenJobObjectW.restype=wt.HANDLE
+    kernel.OpenProcess.argtypes=[wt.DWORD,wt.BOOL,wt.DWORD];kernel.OpenProcess.restype=wt.HANDLE
+    kernel.IsProcessInJob.argtypes=[wt.HANDLE,wt.HANDLE,ct.POINTER(wt.BOOL)];kernel.IsProcessInJob.restype=wt.BOOL
+    kernel.TerminateJobObject.argtypes=[wt.HANDLE,wt.UINT];kernel.TerminateJobObject.restype=wt.BOOL
+    kernel.CloseHandle.argtypes=[wt.HANDLE]
+    job=kernel.OpenJobObjectW(0xC,False,'MapGISNativeUI_'+spec['session'])
+    process=kernel.OpenProcess(0x1000,False,app['pid'])
+    try:
+        owned=wt.BOOL()
+        if not job or not process or not kernel.IsProcessInJob(process,job,ct.byref(owned)) or not owned.value:
+            raise ValueError('PRIVATE_UI_DISCARD_JOB_IDENTITY')
+        save(aborted,{'state':'DISCARD_REQUESTED','request_id':request_id,'application':app,'helper':helper,'normal_close':result})
+        if not kernel.TerminateJobObject(job,0): raise RuntimeError('PRIVATE_UI_DISCARD_JOB_FAILED')
+    finally:
+        if process:kernel.CloseHandle(process)
+        if job:kernel.CloseHandle(job)
 
 
 def _stage_mapgis_environment(folder, executable, host, alias, configuration):
@@ -258,8 +267,8 @@ def _stage_mapgis_environment(folder, executable, host, alias, configuration):
         start = 8+128*slot
         environment_data[start:start+128] = raw+b'\0'*(128-len(raw))
     (host/'MCONFIG.GIS').write_bytes(environment_data)
-    environment_record = {'source':str(environment_source),'source_sha256':hashlib.sha256(original_environment).hexdigest(),
-        'copy':str(host/'MCONFIG.GIS'),'copy_sha256':hashlib.sha256(environment_data).hexdigest(),
+    environment_record = {'source':str(environment_source),'source_sha256':sha(original_environment),
+        'copy':str(host/'MCONFIG.GIS'),'copy_sha256':sha(environment_data),
         'libraries':copied_libraries,'installed_environment_modified':False}
     # Legacy program-relative data loads also require an ASCII program
     # path. Snapshot local runtime DLLs and lookup tables, so future
@@ -285,11 +294,29 @@ def _stage_mapgis_environment(folder, executable, host, alias, configuration):
     save(folder/'environment-copy.json',environment_record)
 
 
+def _close_application(observation, job, discard):
+    import win32con, win32gui, win32job
+
+    alive, guard, snapshot = observation.alive, observation.guard, observation.snapshot
+    for window in snapshot()['windows']:
+        if not alive(): break
+        hwnd = window['hwnd']
+        try:
+            if win32gui.IsWindow(hwnd): win32gui.PostMessage(guard(hwnd), win32con.WM_CLOSE, 0, 0)
+        except Exception:
+            if alive() and win32gui.IsWindow(hwnd): raise
+    end = time.monotonic()+2
+    while alive() and time.monotonic() < end: time.sleep(.05)
+    forced = alive() and discard
+    if forced: win32job.TerminateJobObject(job, 0)
+    return forced
+
+
 def run_child(folder):
     # Avoid a BLAS pool in this owned helper; the path adapter is imported only
     # after binding its UI thread to its own private desktop.
     os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
-    import win32api, win32con, win32event, win32gui, win32job, win32process
+    import win32con, win32event, win32job, win32process
     import psutil
     spec = json.loads((folder/'spec.json').read_text(encoding='utf8'))
     executable = Path(spec['executable']).resolve(strict=True)
@@ -322,7 +349,6 @@ def run_child(folder):
     idle_deadline = time.monotonic()+spec['idle_seconds']
     try:
         if not user.SetThreadDesktop(desktop): raise RuntimeError('PRIVATE_UI_THREAD_BIND')
-        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
         from mapgis_agent.native_paths import NativePathAlias
         from mapgis_agent._ui_dispatch import ActionDispatcher, WindowObservation
         alias = NativePathAlias(folder/'files', folder)
@@ -366,7 +392,7 @@ def run_child(folder):
         observation = WindowObservation(user, desktop, callback_type, pid, process, display_text)
         dispatcher = ActionDispatcher(observation, folder, alias, identity, desktop_name, job,
                                       'MapGISNativeUI_'+spec['session'], save, file_confirm_allowed)
-        alive, guard, snapshot = observation.alive, observation.guard, observation.snapshot
+        alive, snapshot = observation.alive, observation.snapshot
         prepare_action = dispatcher.prepare
         save(folder/'status.json', identity | {'state': 'READY', 'sequence': sequence})
         while alive() and not exit_requested and time.monotonic() < idle_deadline:
@@ -386,17 +412,7 @@ def run_child(folder):
                     elif kind == 'close':
                         if set(params) != {'discard'} or type(params['discard']) is not bool: raise ValueError('PRIVATE_UI_CLOSE_PARAMETERS')
                         save(intent, {'request_sha256': fingerprint, 'state': 'CLOSE_REQUESTED'})
-                        for window in snapshot()['windows']:
-                            if not alive(): break
-                            hwnd = window['hwnd']
-                            try:
-                                if win32gui.IsWindow(hwnd): win32gui.PostMessage(guard(hwnd), win32con.WM_CLOSE, 0, 0)
-                            except Exception:
-                                if alive() and win32gui.IsWindow(hwnd): raise
-                        end = time.monotonic()+2
-                        while alive() and time.monotonic() < end: time.sleep(.05)
-                        forced = alive() and params['discard']
-                        if forced: win32job.TerminateJobObject(job, 0)
+                        forced = _close_application(observation, job, params['discard'])
                         exit_requested = not alive() or forced
                         result.update(state='CLOSED' if exit_requested else 'CLOSE_PENDING', forced_discard=bool(forced))
                     else:

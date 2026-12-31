@@ -2,10 +2,10 @@
   "spdxVersion": "SPDX-2.3",
   "dataLicense": "CC0-1.0",
   "SPDXID": "SPDXRef-DOCUMENT",
-  "name": "MapGIS Local Agent 3.0.0 full",
-  "documentNamespace": "https://github.com/Nolanlaw/mapgis-local-agent/spdx/3.0.0/88d0f29b-15d2-4df6-9bb2-2c3d19c449e2",
+  "name": "MapGIS MCP 3.1.0 full",
+  "documentNamespace": "https://github.com/Nolanlaw/mapgis-mcp/spdx/3.1.0/8279bacc-29a2-4129-8acb-c4474dec9297",
   "creationInfo": {
-    "created": "2026-11-27T05:26:41Z",
+    "created": "2026-12-31T16:51:05Z",
     "creators": [
       "Tool: mapgis-agent-sbom"
     ]
@@ -16,19 +16,19 @@
   "packages": [
     {
       "SPDXID": "SPDXRef-MapGIS-Local-Agent",
-      "name": "mapgis-local-agent",
-      "downloadLocation": "https://github.com/Nolanlaw/mapgis-local-agent",
+      "name": "mapgis-mcp",
+      "downloadLocation": "https://github.com/Nolanlaw/mapgis-mcp",
       "filesAnalyzed": false,
       "licenseDeclared": "Apache-2.0",
       "licenseConcluded": "Apache-2.0",
       "copyrightText": "NOASSERTION",
       "licenseComments": "LICENSE and NOTICE.md",
-      "versionInfo": "3.0.0",
+      "versionInfo": "3.1.0",
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:pypi/mapgis-local-agent@3.0.0"
+          "referenceLocator": "pkg:pypi/mapgis-mcp@3.1.0"
         }
       ]
     },
@@ -59,12 +59,12 @@
       "licenseConcluded": "MIT",
       "copyrightText": "NOASSERTION",
       "licenseComments": "License-Expression: METADATA License-Expression",
-      "versionInfo": "0.8.0",
+      "versionInfo": "0.9.0",
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:pypi/annotated-types@0.8.0"
+          "referenceLocator": "pkg:pypi/annotated-types@0.9.0"
         }
       ]
     },
@@ -77,12 +77,12 @@
       "licenseConcluded": "MIT",
       "copyrightText": "NOASSERTION",
       "licenseComments": "License-Expression: METADATA License-Expression",
-      "versionInfo": "4.15.1",
+      "versionInfo": "4.17.0",
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:pypi/anyio@4.15.1"
+          "referenceLocator": "pkg:pypi/anyio@4.17.0"
         }
       ]
     },
@@ -95,12 +95,12 @@
       "licenseConcluded": "MIT",
       "copyrightText": "NOASSERTION",
       "licenseComments": "License-Expression: METADATA License-Expression",
-      "versionInfo": "26.1.0",
+      "versionInfo": "26.2.0",
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:pypi/attrs@26.1.0"
+          "referenceLocator": "pkg:pypi/attrs@26.2.0"
         }
       ]
     },
@@ -113,12 +113,12 @@
       "licenseConcluded": "MPL-2.0",
       "copyrightText": "NOASSERTION",
       "licenseComments": "License: METADATA License",
-      "versionInfo": "2026.10.23",
+      "versionInfo": "2026.11.20",
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:pypi/certifi@2026.10.23"
+          "referenceLocator": "pkg:pypi/certifi@2026.11.20"
         }
       ]
     },
@@ -149,12 +149,12 @@
       "licenseConcluded": "BSD-3-Clause",
       "copyrightText": "NOASSERTION",
       "licenseComments": "License-Expression: METADATA License-Expression",
-      "versionInfo": "8.5.0",
+      "versionInfo": "8.5.1",
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:pypi/click@8.5.0"
+          "referenceLocator": "pkg:pypi/click@8.5.1"
         }
       ]
     },
@@ -239,12 +239,12 @@
       "licenseConcluded": "Apache-2.0 OR BSD-3-Clause",
       "copyrightText": "NOASSERTION",
       "licenseComments": "License-Expression: METADATA License-Expression",
-      "versionInfo": "50.0.2",
+      "versionInfo": "51.0.1",
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:pypi/cryptography@50.0.2"
+          "referenceLocator": "pkg:pypi/cryptography@51.0.1"
         }
       ]
     },
@@ -293,12 +293,12 @@
       "licenseConcluded": "MIT",
       "copyrightText": "NOASSERTION",
       "licenseComments": "License: METADATA License",
-      "versionInfo": "4.68.0",
+      "versionInfo": "4.69.1",
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:pypi/fonttools@4.68.0"
+          "referenceLocator": "pkg:pypi/fonttools@4.69.1"
         }
       ]
     },
@@ -311,12 +311,12 @@
       "licenseConcluded": "BSD-3-Clause",
       "copyrightText": "NOASSERTION",
       "licenseComments": "License-Expression: METADATA License-Expression",
-      "versionInfo": "1.2.0",
+      "versionInfo": "1.2.1",
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:pypi/geopandas@1.2.0"
+          "referenceLocator": "pkg:pypi/geopandas@1.2.1"
         }
       ]
     },
@@ -364,13 +364,13 @@
       "licenseDeclared": "BSD-3-Clause",
       "licenseConcluded": "BSD-3-Clause",
       "copyrightText": "NOASSERTION",
-      "licenseComments": "License: METADATA License",
-      "versionInfo": "0.28.1",
+      "licenseComments": "License-Expression: METADATA License-Expression",
+      "versionInfo": "0.29.0",
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:pypi/httpx@0.28.1"
+          "referenceLocator": "pkg:pypi/httpx@0.29.0"
         }
       ]
     },
@@ -401,12 +401,12 @@
       "licenseConcluded": "BSD-3-Clause",
       "copyrightText": "NOASSERTION",
       "licenseComments": "License-Expression: METADATA License-Expression",
-      "versionInfo": "3.20",
+      "versionInfo": "3.22",
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:pypi/idna@3.20"
+          "referenceLocator": "pkg:pypi/idna@3.22"
         }
       ]
     },
@@ -563,12 +563,12 @@
       "licenseConcluded": "BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0",
       "copyrightText": "NOASSERTION",
       "licenseComments": "License-Expression: METADATA License-Expression",
-      "versionInfo": "2.5.4",
+      "versionInfo": "2.5.5",
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:pypi/numpy@2.5.4"
+          "referenceLocator": "pkg:pypi/numpy@2.5.5"
         }
       ]
     },
@@ -577,10 +577,10 @@
       "name": "opencv-python-headless",
       "downloadLocation": "NOASSERTION",
       "filesAnalyzed": false,
-      "licenseDeclared": "MIT",
-      "licenseConcluded": "MIT",
+      "licenseDeclared": "Apache-2.0",
+      "licenseConcluded": "Apache-2.0",
       "copyrightText": "NOASSERTION",
-      "licenseComments": "License file: opencv_python_headless-4.13.0.92.dist-info/LICENSE.txt",
+      "licenseComments": "License: METADATA License",
       "versionInfo": "4.13.0.92",
       "externalRefs": [
         {
@@ -617,12 +617,12 @@
       "licenseConcluded": "Apache-2.0 OR BSD-2-Clause",
       "copyrightText": "NOASSERTION",
       "licenseComments": "License-Expression: METADATA License-Expression",
-      "versionInfo": "26.3",
+      "versionInfo": "26.4",
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:pypi/packaging@26.3"
+          "referenceLocator": "pkg:pypi/packaging@26.4"
         }
       ]
     },
@@ -635,12 +635,12 @@
       "licenseConcluded": "BSD-3-Clause",
       "copyrightText": "NOASSERTION",
       "licenseComments": "License-Expression: METADATA License-Expression",
-      "versionInfo": "3.1.0",
+      "versionInfo": "3.1.2",
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:pypi/pandas@3.1.0"
+          "referenceLocator": "pkg:pypi/pandas@3.1.2"
         }
       ]
     },
@@ -707,12 +707,12 @@
       "licenseConcluded": "MIT",
       "copyrightText": "NOASSERTION",
       "licenseComments": "License-Expression: METADATA License-Expression",
-      "versionInfo": "2.14.1",
+      "versionInfo": "2.14.4",
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:pypi/pydantic@2.14.1"
+          "referenceLocator": "pkg:pypi/pydantic@2.14.4"
         }
       ]
     },
@@ -725,12 +725,12 @@
       "licenseConcluded": "MIT",
       "copyrightText": "NOASSERTION",
       "licenseComments": "License-Expression: METADATA License-Expression",
-      "versionInfo": "2.50.1",
+      "versionInfo": "2.50.5",
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:pypi/pydantic-core@2.50.1"
+          "referenceLocator": "pkg:pypi/pydantic-core@2.50.5"
         }
       ]
     },
@@ -743,12 +743,12 @@
       "licenseConcluded": "MIT",
       "copyrightText": "NOASSERTION",
       "licenseComments": "License-Expression: METADATA License-Expression",
-      "versionInfo": "2.16.1",
+      "versionInfo": "2.16.4",
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:pypi/pydantic-settings@2.16.1"
+          "referenceLocator": "pkg:pypi/pydantic-settings@2.16.4"
         }
       ]
     },
@@ -779,12 +779,12 @@
       "licenseConcluded": "BSD-2-Clause",
       "copyrightText": "NOASSERTION",
       "licenseComments": "License-Expression: METADATA License-Expression",
-      "versionInfo": "2.21.0",
+      "versionInfo": "2.21.1",
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:pypi/pygments@2.21.0"
+          "referenceLocator": "pkg:pypi/pygments@2.21.1"
         }
       ]
     },
@@ -833,12 +833,12 @@
       "licenseConcluded": "MIT",
       "copyrightText": "NOASSERTION",
       "licenseComments": "License-Expression: METADATA License-Expression",
-      "versionInfo": "3.3.3",
+      "versionInfo": "3.3.4",
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:pypi/pyparsing@3.3.3"
+          "referenceLocator": "pkg:pypi/pyparsing@3.3.4"
         }
       ]
     },
@@ -869,12 +869,12 @@
       "licenseConcluded": "MIT",
       "copyrightText": "NOASSERTION",
       "licenseComments": "License-Expression: METADATA License-Expression",
-      "versionInfo": "9.1.1",
+      "versionInfo": "9.2.0",
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:pypi/pytest@9.1.1"
+          "referenceLocator": "pkg:pypi/pytest@9.2.0"
         }
       ]
     },
@@ -883,16 +883,16 @@
       "name": "python-dateutil",
       "downloadLocation": "NOASSERTION",
       "filesAnalyzed": false,
-      "licenseDeclared": "BSD-3-Clause AND (Apache-2.0 OR BSD-3-Clause)",
-      "licenseConcluded": "BSD-3-Clause AND (Apache-2.0 OR BSD-3-Clause)",
+      "licenseDeclared": "BSD-3-Clause",
+      "licenseConcluded": "BSD-3-Clause",
       "copyrightText": "NOASSERTION",
-      "licenseComments": "License file: python_dateutil-3.0.0.dist-info/licenses/LICENSE",
-      "versionInfo": "3.0.0",
+      "licenseComments": "License-Expression: METADATA License-Expression",
+      "versionInfo": "4.0.0",
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:pypi/python-dateutil@3.0.0"
+          "referenceLocator": "pkg:pypi/python-dateutil@4.0.0"
         }
       ]
     },
@@ -904,13 +904,13 @@
       "licenseDeclared": "BSD-3-Clause",
       "licenseConcluded": "BSD-3-Clause",
       "copyrightText": "NOASSERTION",
-      "licenseComments": "License: METADATA License",
-      "versionInfo": "1.2.4",
+      "licenseComments": "License-Expression: METADATA License-Expression",
+      "versionInfo": "1.2.5",
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:pypi/python-dotenv@1.2.4"
+          "referenceLocator": "pkg:pypi/python-dotenv@1.2.5"
         }
       ]
     },
@@ -923,12 +923,12 @@
       "licenseConcluded": "Apache-2.0",
       "copyrightText": "NOASSERTION",
       "licenseComments": "License-Expression: METADATA License-Expression",
-      "versionInfo": "0.0.32",
+      "versionInfo": "0.0.37",
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:pypi/python-multipart@0.0.32"
+          "referenceLocator": "pkg:pypi/python-multipart@0.0.37"
         }
       ]
     },
@@ -973,10 +973,10 @@
       "name": "pywin32",
       "downloadLocation": "NOASSERTION",
       "filesAnalyzed": false,
-      "licenseDeclared": "BSD-3-Clause",
-      "licenseConcluded": "BSD-3-Clause",
+      "licenseDeclared": "PSF-2.0",
+      "licenseConcluded": "PSF-2.0",
       "copyrightText": "NOASSERTION",
-      "licenseComments": "Verified name and version: pywin32-312.dist-info/licenses/win32/License.txt; also see com/License.txt and component notices",
+      "licenseComments": "Classifier: METADATA Classifier Python Software Foundation License",
       "versionInfo": "312",
       "externalRefs": [
         {
@@ -1031,12 +1031,12 @@
       "licenseConcluded": "MIT",
       "copyrightText": "NOASSERTION",
       "licenseComments": "License-Expression: METADATA License-Expression",
-      "versionInfo": "2026.9.1",
+      "versionInfo": "2026.12.2",
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:pypi/rpds-py@2026.9.1"
+          "referenceLocator": "pkg:pypi/rpds-py@2026.12.2"
         }
       ]
     },
@@ -1077,24 +1077,6 @@
       ]
     },
     {
-      "SPDXID": "SPDXRef-PyPI-six",
-      "name": "six",
-      "downloadLocation": "NOASSERTION",
-      "filesAnalyzed": false,
-      "licenseDeclared": "MIT",
-      "licenseConcluded": "MIT",
-      "copyrightText": "NOASSERTION",
-      "licenseComments": "License: METADATA License",
-      "versionInfo": "1.17.0",
-      "externalRefs": [
-        {
-          "referenceCategory": "PACKAGE-MANAGER",
-          "referenceType": "purl",
-          "referenceLocator": "pkg:pypi/six@1.17.0"
-        }
-      ]
-    },
-    {
       "SPDXID": "SPDXRef-PyPI-sse-starlette",
       "name": "sse-starlette",
       "downloadLocation": "NOASSERTION",
@@ -1103,12 +1085,12 @@
       "licenseConcluded": "BSD-3-Clause",
       "copyrightText": "NOASSERTION",
       "licenseComments": "License-Expression: METADATA License-Expression",
-      "versionInfo": "3.6.0",
+      "versionInfo": "5.0.1",
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:pypi/sse-starlette@3.6.0"
+          "referenceLocator": "pkg:pypi/sse-starlette@5.0.1"
         }
       ]
     },
@@ -1121,12 +1103,12 @@
       "licenseConcluded": "BSD-3-Clause",
       "copyrightText": "NOASSERTION",
       "licenseComments": "License-Expression: METADATA License-Expression",
-      "versionInfo": "1.10.0",
+      "versionInfo": "1.11.2",
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:pypi/starlette@1.10.0"
+          "referenceLocator": "pkg:pypi/starlette@1.11.2"
         }
       ]
     },
@@ -1157,12 +1139,12 @@
       "licenseConcluded": "MIT",
       "copyrightText": "NOASSERTION",
       "licenseComments": "License-Expression: METADATA License-Expression",
-      "versionInfo": "0.4.4",
+      "versionInfo": "0.4.5",
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:pypi/typing-inspection@0.4.4"
+          "referenceLocator": "pkg:pypi/typing-inspection@0.4.5"
         }
       ]
     },
@@ -1175,12 +1157,12 @@
       "licenseConcluded": "Apache-2.0",
       "copyrightText": "NOASSERTION",
       "licenseComments": "License: METADATA License",
-      "versionInfo": "2026.5",
+      "versionInfo": "2026.6",
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:pypi/tzdata@2026.5"
+          "referenceLocator": "pkg:pypi/tzdata@2026.6"
         }
       ]
     },
@@ -1193,12 +1175,12 @@
       "licenseConcluded": "BSD-3-Clause",
       "copyrightText": "NOASSERTION",
       "licenseComments": "License-Expression: METADATA License-Expression",
-      "versionInfo": "0.54.0",
+      "versionInfo": "0.58.0",
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:pypi/uvicorn@0.54.0"
+          "referenceLocator": "pkg:pypi/uvicorn@0.58.0"
         }
       ]
     },
@@ -1690,11 +1672,6 @@
       "spdxElementId": "SPDXRef-MapGIS-Local-Agent",
       "relationshipType": "DEPENDS_ON",
       "relatedSpdxElement": "SPDXRef-PyPI-shapely"
-    },
-    {
-      "spdxElementId": "SPDXRef-MapGIS-Local-Agent",
-      "relationshipType": "DEPENDS_ON",
-      "relatedSpdxElement": "SPDXRef-PyPI-six"
     },
     {
       "spdxElementId": "SPDXRef-MapGIS-Local-Agent",

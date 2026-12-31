@@ -12,7 +12,10 @@ from shapely import STRtree
 from shapely.geometry import LineString,Point,mapping
 from shapely.ops import substring,unary_union
 
-from .core import Bridge,BridgeError,json_text,native_ids,read_native,sha
+from .foundation import BridgeError, sha, strict_json_text as json_text
+from .io.native import native_ids, require_native_crs
+from .ledger.sqlite_ledger import SQLiteLedger as Bridge
+from .snapshot import read_native
 from .creation import prepare_creation
 
 
@@ -161,7 +164,6 @@ def analyze_network(file:str,expected_sha256:str,parameters:dict)->dict:
 
 def prepare_network(bridge:Bridge,file:str,expected_sha256:str,parameters:dict,template:dict,request_id:str)->dict:
     if Path(template.get('name','')).suffix.lower()!='.wl':raise BridgeError('NETWORK_WL_OUTPUT_REQUIRED')
-    from .core import require_native_crs
     _,reader,_=read_native(Path(file).resolve(strict=True))
     require_native_crs(reader,template.get('crs',{}),'NETWORK_CRS_MISMATCH')
     result=analyze_network(file,expected_sha256,parameters)

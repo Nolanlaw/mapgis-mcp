@@ -111,7 +111,7 @@ def test_core_split_share_cross_binds_source_zip_and_keeps_both_gdal_payloads(tm
     (root / 'packaging').mkdir(parents=True)
     for name in ('native-sources.json', 'backend-sources.json'):
         (root / 'packaging' / name).write_text('[]', encoding='utf-8')
-    (root / 'pyproject.toml').write_text('[project]\nname="mapgis-local-agent"\nversion="3.0.0"\n', encoding='utf-8')
+    (root / 'pyproject.toml').write_text('[project]\nname="mapgis-mcp"\nversion="3.1.0"\n', encoding='utf-8')
     monkeypatch.setattr(builder, 'ROOT', root)
     monkeypatch.setattr(builder, 'public_sources', lambda portable: {
         'pyproject.toml': root / 'pyproject.toml', 'packaging/fixture.json': root / 'packaging/backend-sources.json'})
@@ -130,7 +130,7 @@ def test_core_split_share_cross_binds_source_zip_and_keeps_both_gdal_payloads(tm
     site = tmp_path / 'site-packages'
     site_payload = {'rasterio.libs/gdal-rasterio.dll': b'GDAL 3.10.3', 'pyogrio.libs/gdal-pyogrio.dll': b'GDAL 3.12.4',
                     'cv2/cv2.pyd': b'OpenCV', 'llvmlite/binding/llvmlite.dll': b'LLVMLite', 'numba/init.py': b'',
-                    'pyflwdir/init.py': b'', '_editable_impl_mapgis_local_agent.pth': b'local development path',
+                    'pyflwdir/init.py': b'', '_editable_impl_mapgis_mcp.pth': b'local development path',
                     'pefile.py': b'analysis only', 'postinstall/direct_url.json': b'not a distribution input'}
     for name, content in site_payload.items():
         path = site / name
@@ -173,7 +173,7 @@ def test_core_split_share_cross_binds_source_zip_and_keeps_both_gdal_payloads(tm
 
 def test_mcpb_unpack_and_launch_declared_stdio_command(tmp_path):
     builder = _script('package_share')
-    extension = tmp_path / 'mapgis-local-agent.mcpb'
+    extension = tmp_path / 'mapgis-mcp.mcpb'
     assert builder.build_mcpb(extension)['sha256'] == builder.sha(extension)
     bundle = tmp_path / 'extension'
     with ZipFile(extension) as archive:

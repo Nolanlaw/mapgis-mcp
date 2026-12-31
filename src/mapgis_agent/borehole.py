@@ -3,8 +3,9 @@ from __future__ import annotations
 import math
 import numpy as np
 from scipy.spatial import geometric_slerp
-from .core import BridgeError
-from .raster import explicit_crs,crs_metadata
+from .foundation import BridgeError
+from .io.crs_sidecar import explicit_crs
+from .raster import crs_metadata
 from ._vendor.wellpathpy.mincurve import minimum_curvature,minimum_curvature_inner
 from ._vendor.wellpathpy.geometry import direction_vector,spherical
 

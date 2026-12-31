@@ -8,30 +8,15 @@ it is NOT proof of live UI presentation or desktop reopen acceptance.
 """
 from __future__ import annotations
 
-import math
 import struct
 from pathlib import Path
 from typing import Any
 
-import pandas as pd
 from pymapgis import Reader
 
-from .core import BridgeError, annotation_text, native_ids, read_native, scalar, sha
-
-
-def _safe_scalar(value: Any) -> Any:
-    """Normalize pandas / numpy / float values to JSON-safe primitives or None."""
-    if value is None:
-        return None
-    try:
-        if pd.isna(value):
-            return None
-    except Exception:
-        pass
-    val = scalar(value)
-    if isinstance(val, float) and (math.isnan(val) or not math.isfinite(val)):
-        return None
-    return val
+from .foundation import BridgeError, sha
+from .foundation.scalars import safe_scalar as _safe_scalar
+from .snapshot import ImmutableNativeSnapshot, read_snapshot, snapshot_from_parsed
 
 
 def _values_equal(v1: Any, v2: Any) -> bool:
@@ -88,7 +73,13 @@ def _diff_dicts(d_before: dict[str, Any], d_after: dict[str, Any]) -> dict[str, 
     return diff
 
 
-def compare_native_files(before: str, after: str, limit: int = 100) -> dict[str, Any]:
+def compare_native_files(
+    before: str, after: str, limit: int = 100, *,
+    before_snapshot: ImmutableNativeSnapshot | None = None,
+    after_snapshot: ImmutableNativeSnapshot | None = None,
+    before_native_data: tuple[bytes, object, list[tuple[int, int]]] | None = None,
+    after_native_data: tuple[bytes, object, list[tuple[int, int]]] | None = None,
+) -> dict[str, Any]:
     """Compare two saved native MapGIS files by physical record slots.
 
     Args:
@@ -107,57 +98,43 @@ def compare_native_files(before: str, after: str, limit: int = 100) -> dict[str,
     if limit > 1000:
         raise BridgeError("limit exceeds maximum allowed limit (1000)")
 
-    before_path = Path(before)
-    if not before_path.exists():
+    before_path, after_path = Path(before), Path(after)
+    if before_snapshot is None and before_native_data is None and not before_path.exists():
         raise BridgeError(f"File not found: {before}")
-    after_path = Path(after)
-    if not after_path.exists():
+    if after_snapshot is None and after_native_data is None and not after_path.exists():
         raise BridgeError(f"File not found: {after}")
 
-    blob_before, reader_before, sections_before = read_native(before_path)
-    blob_after, reader_after, sections_after = read_native(after_path)
+    def resolve(path, snapshot, data):
+        if snapshot is not None:
+            return snapshot
+        return read_snapshot(path) if data is None else snapshot_from_parsed(path, *data)
 
-    if reader_before.shapeType != reader_after.shapeType:
-        raise BridgeError(
-            f"Incompatible native types: {reader_before.shapeType} vs {reader_after.shapeType}"
-        )
+    left = resolve(before_path, before_snapshot, before_native_data)
+    right = resolve(after_path, after_snapshot, after_native_data)
+    if left.shape_type != right.shape_type:
+        raise BridgeError(f"Incompatible native types: {left.shape_type} vs {right.shape_type}")
 
-    before_ids = native_ids(reader_before)
-    after_ids = native_ids(reader_after)
-
-    before_id_set = set(before_ids)
-    after_id_set = set(after_ids)
-
-    added_ids = [rid for rid in after_ids if rid not in before_id_set]
-    removed_ids = [rid for rid in before_ids if rid not in after_id_set]
-    common_ids = [rid for rid in before_ids if rid in after_id_set]
-
-    before_row_map = {rid: idx for idx, rid in enumerate(before_ids)}
-    after_row_map = {rid: idx for idx, rid in enumerate(after_ids)}
-
+    blob_before, blob_after = left.blob, right.blob
+    before_ids, after_ids = left.ids, right.ids
+    before_row_map, after_row_map = left.id_to_row, right.id_to_row
+    identical = blob_before == blob_after
+    added_ids = [] if identical else [rid for rid in after_ids if rid not in before_row_map]
+    removed_ids = [] if identical else [rid for rid in before_ids if rid not in after_row_map]
     changed_ids: list[int] = []
-    unchanged_ids: list[int] = []
+    unchanged_ids = list(before_ids) if identical else []
     common_changes_map: dict[int, dict[str, Any]] = {}
 
-    for rid in common_ids:
+    for rid in () if identical else before_ids:
+        if rid not in after_row_map:
+            continue
         r_before = before_row_map[rid]
         r_after = after_row_map[rid]
-
-        geom_b = reader_before.geom[r_before]
-        geom_a = reader_after.geom[r_after]
-        wkb_b = geom_b.wkb
-        wkb_a = geom_a.wkb
-        geom_changed = (wkb_b != wkb_a)
-
-        attrs_b = _extract_attributes(reader_before, r_before)
-        attrs_a = _extract_attributes(reader_after, r_after)
-        attr_diff = _diff_dicts(attrs_b, attrs_a)
-
-        style_b = _extract_style(reader_before, r_before)
-        style_a = _extract_style(reader_after, r_after)
-        style_diff = _diff_dicts(style_b, style_a)
-        text_b = annotation_text(blob_before, sections_before, rid) if reader_before.shapeType == "POINT" else None
-        text_a = annotation_text(blob_after, sections_after, rid) if reader_after.shapeType == "POINT" else None
+        wkb_b, wkb_a = left.row_wkb(r_before), right.row_wkb(r_after)
+        geom_changed = wkb_b != wkb_a
+        attr_diff = _diff_dicts(left.row_attributes(r_before, safe=True),
+                                right.row_attributes(r_after, safe=True))
+        style_diff = _diff_dicts(left.row_style(r_before), right.row_style(r_after))
+        text_b, text_a = left.annotation_text(rid), right.annotation_text(rid)
         text_changed = text_b != text_a
 
         if geom_changed or attr_diff or style_diff or text_changed:
@@ -197,16 +174,15 @@ def compare_native_files(before: str, after: str, limit: int = 100) -> dict[str,
             all_changes.append(common_changes_map[rid])
         elif rid in after_row_map:
             r_after = after_row_map[rid]
-            geom_a = reader_after.geom[r_after]
-            attrs_a = _extract_attributes(reader_after, r_after)
-            style_a = _extract_style(reader_after, r_after)
+            attrs_a = right.row_attributes(r_after, safe=True)
+            style_a = right.row_style(r_after)
 
             all_changes.append({
                 "record_id": rid,
                 "status": "added",
                 "geometry": {
                     "before_wkb_sha256": None,
-                    "after_wkb_sha256": sha(geom_a.wkb),
+                    "after_wkb_sha256": sha(right.row_wkb(r_after)),
                 },
                 "attributes": {
                     col: {"before": None, "after": val}
@@ -217,20 +193,19 @@ def compare_native_files(before: str, after: str, limit: int = 100) -> dict[str,
                     for k, val in sorted(style_a.items())
                 },
                 "changed_fields": ["attributes", "geometry", "style"],
-                "text": {"before": None, "after": annotation_text(blob_after, sections_after, rid)}
-                        if reader_after.shapeType == "POINT" else None,
+                "text": {"before": None, "after": right.annotation_text(rid)}
+                        if right.shape_type == "POINT" else None,
             })
         elif rid in before_row_map:
             r_before = before_row_map[rid]
-            geom_b = reader_before.geom[r_before]
-            attrs_b = _extract_attributes(reader_before, r_before)
-            style_b = _extract_style(reader_before, r_before)
+            attrs_b = left.row_attributes(r_before, safe=True)
+            style_b = left.row_style(r_before)
 
             all_changes.append({
                 "record_id": rid,
                 "status": "removed",
                 "geometry": {
-                    "before_wkb_sha256": sha(geom_b.wkb),
+                    "before_wkb_sha256": sha(left.row_wkb(r_before)),
                     "after_wkb_sha256": None,
                 },
                 "attributes": {
@@ -242,8 +217,8 @@ def compare_native_files(before: str, after: str, limit: int = 100) -> dict[str,
                     for k, val in sorted(style_b.items())
                 },
                 "changed_fields": ["attributes", "geometry", "style"],
-                "text": {"before": annotation_text(blob_before, sections_before, rid), "after": None}
-                        if reader_before.shapeType == "POINT" else None,
+                "text": {"before": left.annotation_text(rid), "after": None}
+                        if left.shape_type == "POINT" else None,
             })
 
     total_changes = len(all_changed_or_diff_ids)
@@ -251,22 +226,25 @@ def compare_native_files(before: str, after: str, limit: int = 100) -> dict[str,
         return {"coordinate_type": blob[91], "coordinate_unit": blob[92],
                 "projection_index": blob[109], "ellipsoid_index": blob[110],
                 "stored_map_scale": _safe_scalar(struct.unpack_from("<d", blob, 143)[0]),
-                "header_record_count": struct.unpack_from("<I", blob, 260)[0]}
-    metadata_changes = _diff_dicts(coordinate_metadata(blob_before), coordinate_metadata(blob_after))
+                "header_record_count": struct.unpack_from("<I", blob, 260)[0],
+                "header_arc_count": struct.unpack_from("<I", blob, 260)[0] if blob[:8] == b"WMAP`D23" else None,
+                "header_region_count": struct.unpack_from("<I", blob, 276)[0] if blob[:8] == b"WMAP`D23" else None}
+    headers = {"before": coordinate_metadata(blob_before), "after": coordinate_metadata(blob_after)}
+    metadata_changes = _diff_dicts(headers["before"], headers["after"])
 
     return {
         "scope": "PHYSICAL_IDS_ONLY",
         "native_reopen": "NOT_VERIFIED",
-        "type": reader_before.shapeType,
+        "type": left.shape_type,
         "before": {
             "path": str(before_path.resolve()),
-            "sha256": sha(blob_before),
+            "sha256": left.blob_sha256,
             "bytes": len(blob_before),
             "count": len(before_ids),
         },
         "after": {
             "path": str(after_path.resolve()),
-            "sha256": sha(blob_after),
+            "sha256": right.blob_sha256,
             "bytes": len(blob_after),
             "count": len(after_ids),
         },
@@ -283,9 +261,10 @@ def compare_native_files(before: str, after: str, limit: int = 100) -> dict[str,
         "ids_truncated": {key: len(ids) > limit for key, ids in
                           (("added", added_ids), ("removed", removed_ids),
                            ("changed", changed_ids), ("unchanged", unchanged_ids))},
+        "header_metadata": headers,
         "metadata_changes": metadata_changes,
         "records_equal": total_changes == 0,
-        "bytes_equal": blob_before == blob_after,
+        "bytes_equal": identical,
         "total": total_changes,
         "returned": len(all_changes),
         "limit": limit,

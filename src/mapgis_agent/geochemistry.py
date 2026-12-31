@@ -2,13 +2,13 @@
 from __future__ import annotations
 
 import csv
-from pathlib import Path
 
 import numpy as np
 from openpyxl import Workbook
 
 from .artifacts import begin_bundle,finish_bundle,fail_bundle
-from .core import Bridge,BridgeError,json_text
+from .foundation import BridgeError, strict_json_text as json_text
+from .ledger.sqlite_ledger import SQLiteLedger as Bridge
 from .tables import read_table
 
 

@@ -759,6 +759,24 @@ def _encode_lines(
     gdf: gpd.GeoDataFrame, params: Optional[pd.DataFrame], factor: float
 ) -> Tuple[bytes, bytes]:
     """Encode the .wl line index and coordinate sections (first record empty)."""
+    if params is None and not shapely.has_z(gdf.geometry.array).any():
+        # The default record is constant except for count and byte offset.
+        counts = shapely.get_num_coordinates(gdf.geometry.array)
+        if counts.sum() * 16 + 2 <= 0x7fffffff:
+            record = bytearray(_LINE_RECORD_SIZE)
+            record[:2] = b"\x01\x02"
+            struct.pack_into("<hB", record, 22, _DEFAULT_LINETYPE, _DEFAULT_AUX_LINETYPE & 255)
+            struct.pack_into("<h", record, 26, _DEFAULT_LINE_COLOR)
+            struct.pack_into("<f", record, 30, _DEFAULT_LINE_WIDTH)
+            struct.pack_into("<ff", record, 35, _DEFAULT_LINE_COEF, _DEFAULT_LINE_COEF)
+            index = bytearray(_LINE_RECORD_SIZE) + record * len(gdf)
+            if len(gdf):
+                spans = np.ndarray((len(gdf), 2), dtype="<i4", buffer=index,
+                                   offset=_LINE_RECORD_SIZE + 10, strides=(_LINE_RECORD_SIZE, 4))
+                spans[:, 0] = counts
+                spans[:, 1] = 2 + (counts.cumsum() - counts) * 16
+            xy = shapely.get_coordinates(gdf.geometry.array) * factor
+            return bytes(index), b"\x00\x00" + xy.astype("<f8", copy=False).tobytes()
     index = bytearray(_LINE_RECORD_SIZE)
     coords = bytearray(b"\x00\x00")
     for i, geom in enumerate(gdf.geometry):
@@ -865,16 +883,19 @@ def _encode_line_aux(
     head8 (index 7): 4-byte lead plus one int32 per line, 0x00010000 ORed
     with the line layer (layer 100 -> 0x64, layer 5 -> 0x05, native-verified).
     """
-    nodes = bytearray(24)
-    boxes = struct.pack("<4d", *(gdf.total_bounds * factor))
-    flags = struct.pack("<i", _LINE_FLAG_BASE)
-    for i, geom in enumerate(gdf.geometry):
-        nodes += struct.pack("<2i", 2 * i + 1, 2 * i + 2) + _WL_NODE_TABLE_PAD
-        minx, miny, maxx, maxy = (v * factor for v in geom.bounds)
-        boxes += struct.pack("<4d", minx, miny, maxx, maxy)
-        row = params.iloc[i] if params is not None else None
-        layer = int(row["layer"]) if (row is not None and "layer" in row.index) else 0
-        flags += struct.pack("<i", _LINE_FLAG_BASE | (layer & 0xFF))
+    n = len(gdf)
+    nodes = bytearray(24 * (n + 1))
+    boxes = bytearray(32 * (n + 1))
+    flags = bytearray(4 * (n + 1))
+    pairs = np.ndarray((n, 2), dtype="<i4", buffer=nodes, offset=24, strides=(24, 4))
+    pairs[:] = np.arange(1, 2 * n + 1, dtype="<i4").reshape(-1, 2)
+    extents = np.frombuffer(boxes, dtype="<f8").reshape(-1, 4)
+    extents[0] = gdf.total_bounds * factor
+    extents[1:] = shapely.bounds(gdf.geometry.array) * factor
+    layers = np.frombuffer(flags, dtype="<i4")
+    layers.fill(_LINE_FLAG_BASE)
+    if params is not None and "layer" in params:
+        layers[1:] |= np.fromiter((int(v) & 0xFF for v in params["layer"]), dtype="<i4", count=n)
 
     meta = bytearray(_LINE_META_SIZE)
     struct.pack_into("<Q", meta, 0, _filetime_now())
@@ -1087,12 +1108,40 @@ def _encode_polygon_params(params: Optional[pd.DataFrame], count: int) -> bytes:
     return bytes(buf)
 
 
+def _polygon_topology(gdf, make_valid, snap_tolerance):
+    polygons = list(gdf.geometry)
+    if make_valid:
+        polygons = [
+            shapely.make_valid(g) if not g.is_valid else g for g in polygons
+        ]
+    decomposer = _PolygonArcDecomposer(polygons, snap_tolerance)
+    arcs, topo = decomposer.build()
+
+    # 结点注册（弧段端点去重，1 起编号）。原生 head_2 前导表 =
+    # [u16 0] + 每结点 (0, 结点号)，topo 记录前两字段 = 弧的起止结点号
+    # （2026-10-17 原生 J43C001002 面文件定案：LDZOFBB010 26 弧 52 结点
+    # → 前导 210 字节，arc1 偏移 210 实测吻合）。
+    node_ids: Dict[Tuple[float, float], int] = {}
+    for arc in arcs:
+        for x, y in (arc[0], arc[-1]):
+            key = (round(float(x), 12), round(float(y), 12))
+            node_ids.setdefault(key, len(node_ids) + 1)
+    n = len(node_ids)
+    if n > 65535:
+        raise ValueError(
+            f"NATIVE_NODE_LIMIT_EXCEEDED: WP unique nodes ({n}) exceed MapGIS 6.7 uint16 limit (65535); "
+            "split into multiple sheets or simplify topology"
+        )
+    return arcs, topo, node_ids
+
+
 def _encode_polygons(
     gdf: gpd.GeoDataFrame,
     params: Optional[pd.DataFrame],
     factor: float,
     make_valid: bool,
     snap_tolerance: float,
+    prepared_topology=None,
 ) -> Tuple[
     bytes,
     bytes,
@@ -1107,34 +1156,13 @@ def _encode_polygons(
     Also returns the decomposed arcs (unscaled) and their per-arc layers for
     the auxiliary sections.
     """
-    polygons = list(gdf.geometry)
-    if make_valid:
-        polygons = [
-            shapely.make_valid(g) if not g.is_valid else g for g in polygons
-        ]
-    decomposer = _PolygonArcDecomposer(polygons, snap_tolerance)
-    arcs, topo = decomposer.build()
+    arcs, topo, node_ids = prepared_topology or _polygon_topology(gdf, make_valid, snap_tolerance)
 
-    # 结点注册（弧段端点去重，1 起编号）。原生 head_2 前导表 =
-    # [u16 0] + 每结点 (0, 结点号)，topo 记录前两字段 = 弧的起止结点号
-    # （2026-10-17 原生 J43C001002 面文件定案：LDZOFBB010 26 弧 52 结点
-    # → 前导 210 字节，arc1 偏移 210 实测吻合）。
-    node_ids: Dict[Tuple[float, float], int] = {}
-    node_list: List[Tuple[float, float]] = []
+    def node_id(pt):
+        return node_ids[(round(float(pt[0]), 12), round(float(pt[1]), 12))]
 
-    def node_id(pt: Tuple[float, float]) -> int:
-        key = (round(float(pt[0]), 12), round(float(pt[1]), 12))
-        if key not in node_ids:
-            node_ids[key] = len(node_list) + 1
-            node_list.append(key)
-        return node_ids[key]
-
-    for arc in arcs:
-        node_id(arc[0])
-        node_id(arc[-1])
-
-    lead = struct.pack("<H", 0)
-    for nid in range(1, len(node_list) + 1):
+    lead = bytearray(2)
+    for nid in range(1, len(node_ids) + 1):
         # 原生表项 = (0, 结点号)（MapGIS 重存版逐字节实证 2026-10-18；
         # 新建文件 lee.wp 则整表缺省、坐标紧随 u16 前导）
         lead += struct.pack("<2H", 0, nid)
@@ -1142,7 +1170,7 @@ def _encode_polygons(
     # 弧段所在图层 = 其区要素的类码图层（原生实证：区类码 2 → 弧记录
     # 图层@47=2、head_8 标志=0x10002；默认 1）
     # MapGIS 保存时把弧图层规范为 0（重存版逐字节实证 2026-10-18）
-    polygon_layers: List[int] = [0] * len(polygons)
+    polygon_layers: List[int] = [0] * len(gdf)
     if params is not None:
         layer_col = "class" if "class" in params.columns else (
             "layer" if "layer" in params.columns else None
@@ -1205,17 +1233,11 @@ def _encode_polygon_label_boxes(
     box / display anchor).  MapGIS's renderer requires this section; without
     it the regions parse but never draw.
     """
-    out = struct.pack("<I", 3086) + b"\x00" * 28
-    for geom in gdf.geometry:
-        minx, miny, maxx, maxy = geom.bounds
-        out += struct.pack(
-            "<4d",
-            minx * factor,
-            miny * factor,
-            maxx * factor,
-            maxy * factor,
-        )
-    return out
+    out = bytearray(32 * (len(gdf) + 1))
+    struct.pack_into("<I", out, 0, 3086)
+    boxes = np.frombuffer(out, dtype="<f8", offset=32).reshape(-1, 4)
+    boxes[:] = shapely.bounds(gdf.geometry.array) * factor
+    return bytes(out)
 
 
 def _encode_polygon_footer(gdf: gpd.GeoDataFrame) -> bytes:
@@ -1507,7 +1529,10 @@ class Writer:
             return 1.0
         return 1000.0 / self._map_scale
 
-    def _sections(self) -> Dict[int, bytes]:
+    def _prepare_polygon_topology(self):
+        return _polygon_topology(self._gdf, self._make_valid, self._snap)
+
+    def _sections(self, prepared_topology=None) -> Dict[int, bytes]:
         factor = self._scale_factor()
         meta = getattr(self._gdf, "attrs", {}).get("mapgis_field_meta")
         specs = _fields_from_dataframe(self._attr, meta)
@@ -1565,7 +1590,7 @@ class Writer:
                 return merged
             return secs
         index, coords, topo_bytes, params, arcs, arc_layers, topo_pairs = _encode_polygons(
-            self._gdf, self._params, factor, self._make_valid, self._snap
+            self._gdf, self._params, factor, self._make_valid, self._snap, prepared_topology
         )
         meta3, aux5, meta6, boxes, flags = _encode_polygon_aux(
             arcs, factor, arc_layers
@@ -1802,7 +1827,7 @@ class Writer:
     def crs(self) -> Any:
         return self._crs
 
-    def to_file(self, filepath: Any) -> None:
+    def to_file(self, filepath: Any, *, _prepared_topology=None) -> None:
         """Write the MapGIS file.  The extension must match the geometry type."""
         path = os.fspath(filepath)
         expected = _EXT_FOR[self.shapeType]
@@ -1812,7 +1837,7 @@ class Writer:
                 f"cannot write {self.shapeType} geometry to {path!r}: "
                 f"geometry type {self.shapeType} requires a {expected} output file"
             )
-        sections = self._sections()
+        sections = self._sections(_prepared_topology)
         tail = sections.pop("_tail", b"")
         header_fields = {
             **_crs_header_fields(self._crs, self._map_scale),

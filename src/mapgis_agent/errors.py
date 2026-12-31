@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 from enum import StrEnum
+import re
 import sqlite3
 
 from pydantic import ValidationError
+
+from .foundation.exceptions import BridgeError
 
 
 class ErrorCategory(StrEnum):
@@ -54,11 +57,13 @@ _PUBLIC_CODES = {
                                       'MISSING_BEST_GRID', 'PROJECTION_DOMAIN', 'SHEET_GEOGRAPHIC_CRS',
                                       'CRS_SIDECAR_INVALID', 'CRS_SIDECAR_NATIVE_HEADER', 'DBS_CRS',
                                       'DBS_FALSE_EASTING', 'SURVEY_WT_CRS_CONTRACT', 'SURVEY_WT_SCALE_REQUIRED',
-                                      'INTERCHANGE_CRS'),
+                                      'INTERCHANGE_CRS', 'CRS_MISMATCH', 'IMPORT_CRS_MISMATCH',
+                                      'UNSUPPORTED_NATIVE_CRS_ENCODING', 'UNREPRESENTABLE_NATIVE_CRS'),
     ErrorCategory.DOMAIN_PRECONDITION: ('HOST_OBSERVATION_REQUIRED', 'INVALID_GEOMETRY',
                                         'EXPLICIT_LINE_ROLE_REQUIRED', 'GEOREFERENCE_NOT_ACCEPTED',
                                         'DBS_ADJACENCY', 'DBS_TOPOLOGY', 'SURVEY_WT_LAYOUT',
-                                        'INTERCHANGE_GEOMETRY', 'PROVIDER_UNAVAILABLE'),
+                                        'INTERCHANGE_GEOMETRY', 'PROVIDER_UNAVAILABLE', 'PLAN_AUDIT_FAILED',
+                                        'CONTROL_ILL_CONDITIONED', 'PAGE_ELEMENT_OUT_OF_BOUNDS'),
     ErrorCategory.VALIDATION_ERROR: ('INVALID_SURFACE', 'INVALID_LIMIT', 'INVALID_JOB_PROGRESS',
                                      'UNEXPECTED_PARAMETERS', 'INVALID_TOOL_ARGUMENTS', 'PLAN_CYCLE',
                                      'PLAN_DUPLICATE_NODE', 'PLAN_UNKNOWN_NODE', 'PLAN_OUTPUT_KEY',
@@ -67,12 +72,14 @@ _PUBLIC_CODES = {
                                      'DBS_BOUNDARY', 'DBS_TOLERANCE', 'DBS_WINDOW', 'DBS_POLICY', 'L2_PARAMETER_BLOCK',
                                      'SURVEY_WT_FORMAT', 'INTERCHANGE_TARGET', 'INTERCHANGE_SOURCE',
                                      'INTERCHANGE_LAYER', 'INTERCHANGE_STYLE', 'INTERCHANGE_METADATA',
-                                     'INTERCHANGE_SURPAC', 'INTERCHANGE_DRILLHOLES'),
+                                     'INTERCHANGE_SURPAC', 'INTERCHANGE_DRILLHOLES',
+                                     'ATTRIBUTE_ENCODING_ERROR', 'NATIVE_NODE_LIMIT_EXCEEDED'),
     ErrorCategory.AUTHORIZATION_BOUNDARY: ('PRIVATE_UI_AUTHORIZATION_REQUIRED', 'ARTIFACT_OBJECT_PATH',
                                            'PLAN_UNBOUND_READ', 'PLAN_OUTPUT_PATH', 'PLAN_EFFECT', 'FDR_LEAK',
                                            'DBS_WRITE_ROOT_REQUIRED', 'INTERCHANGE_WRITE_ROOT'),
     ErrorCategory.NATIVE_RUNTIME: ('NATIVE_PROTOCOL', 'NATIVE_RESULT_DIFF', 'NATIVE_TIMEOUT', 'NATIVE_RUNTIME',
-                                   'NATIVE_L2_BUILD_MISMATCH', 'NATIVE_L2_READBACK', 'SURVEY_WT_READBACK'),
+                                   'NATIVE_L2_BUILD_MISMATCH', 'NATIVE_L2_READBACK', 'SURVEY_WT_READBACK',
+                                   'LICENSE_SERVER_UNAVAILABLE', 'NATIVE_DLL_INIT_FAILED', 'PRIVATE_DESKTOP_FAILED'),
     ErrorCategory.ARTIFACT_STATE: ('OUTPUT_CONFLICT', 'OUTPUT_MISSING', 'INCOMPLETE_OUTPUT', 'ARTIFACT_INCOMPLETE',
                                    'ARTIFACT_PRODUCER_RUNNING', 'ARTIFACT_PUBLICATION_CONFLICT',
                                    'ARTIFACT_CANDIDATE_CHANGED', 'ARTIFACT_OBJECT_MISSING', 'ARTIFACT_OBJECT_CORRUPT',
@@ -84,6 +91,25 @@ _PUBLIC_CODES = {
                               'PLAN_MISSING', 'FDR_REQUEST_MISSING', 'UNKNOWN_PROVIDER'),
 }
 _CODE_FAMILY = {code: category for category, codes in _PUBLIC_CODES.items() for code in codes}
+
+
+_EXPLAINED = {ErrorCategory.VALIDATION_ERROR, ErrorCategory.DOMAIN_PRECONDITION, ErrorCategory.GEODETIC_CONTRACT}
+
+
+def _explanation(exc: Exception, category: ErrorCategory) -> str:
+    """Say what is wrong with the caller's own arguments. Input values, paths and foreign exceptions stay out."""
+    if isinstance(exc, ValidationError):
+        problems = []
+        for item in exc.errors(include_url=False, include_input=False, include_context=False)[:6]:
+            name = '.'.join(map(str, item['loc'])) or 'arguments'
+            reason = {'missing': 'is required', 'extra_forbidden': 'is not a known argument',
+                      'value_error': 'is not valid', 'assertion_error': 'is not valid'}.get(item['type'])
+            problems.append(f"{name} {reason or item['msg'][:1].lower() + item['msg'][1:200]}")
+        return ' ' + '; '.join(problems) + '.'
+    if isinstance(exc, BridgeError) and category in _EXPLAINED:
+        text = re.split(r'[A-Za-z]:[\\/]|\\\\', ' '.join(str(exc).split()))[0].strip()
+        return f' {text[:400]}'
+    return ''
 
 
 def classify_error(exc: Exception) -> dict:
@@ -129,5 +155,14 @@ def classify_error(exc: Exception) -> dict:
         tool, operation = 'mapgis_run_plan', 'resume'
         hint = 'Check the current plan and its CAS checkpoint before resuming.'
         retryable = code == 'PLAN_BUSY'
+    elif code in {'UNSUPPORTED_NATIVE_CRS_ENCODING', 'UNREPRESENTABLE_NATIVE_CRS'}:
+        message = 'MapGIS 6.7 files cannot store this coordinate system, for example CGCS2000.'
+        hint = ('Add "crs_delivery_mode": "dual_sidecar" to crs and use a new request ID. '
+                'The coordinate system is then saved in a small file beside the layer.')
+    elif code == 'EXPLICIT_CRS':
+        hint = 'Pass crs as {"definition": "EPSG:4549", "axis_order": "xy"}. WKT or complete PROJ text also works.'
+    elif code == 'IMPORT_CRS_MISMATCH':
+        hint = 'Give the output the coordinate system of the input, or set reproject to true.'
+    message += _explanation(exc, category)
     return {'error_code': code, 'category': category.value, 'retryable': retryable, 'message': message,
             'recovery': {'suggested_tool': tool, 'suggested_operation': operation, 'hint': hint}}

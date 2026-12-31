@@ -68,3 +68,6 @@ class MapGIS10ProviderStub(MapGISProvider):
 
     def supports_operation(self, op_id):
         return False
+
+
+MapGIS10StubProvider = MapGIS10ProviderStub

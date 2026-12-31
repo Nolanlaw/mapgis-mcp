@@ -1,14 +1,14 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.nolanlaw/mapgis-local-agent",
-  "title": "MapGIS Local Agent",
+  "name": "io.github.Nolanlaw/mapgis-mcp",
+  "title": "MapGIS MCP",
   "description": "Local MapGIS 6.7 file editing, reproducible map plans, cartographic checks, and GIS interchange.",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "repository": {
-    "url": "https://github.com/Nolanlaw/mapgis-local-agent",
+    "url": "https://github.com/Nolanlaw/mapgis-mcp",
     "source": "github"
   },
-  "websiteUrl": "https://github.com/Nolanlaw/mapgis-local-agent/blob/main/docs/V3-DELIVERY-REPORT.md",
+  "websiteUrl": "https://github.com/Nolanlaw/mapgis-mcp#readme",
   "icons": [
     {
       "src": "https://raw.githubusercontent.com/google/material-design-icons/master/src/maps/map/materialicons/24px.svg",
@@ -20,8 +20,8 @@
     {
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
-      "identifier": "mapgis-local-agent",
-      "version": "3.0.0",
+      "identifier": "mapgis-mcp",
+      "version": "3.1.0",
       "runtimeHint": "uvx",
       "transport": {"type": "stdio"},
       "packageArguments": [
@@ -57,7 +57,7 @@
       "releaseStatus": "Manifest for owner-controlled publication. Use the offline share or a trusted local installation until the owner publishes the listed package.",
       "nativePlatform": "win32",
       "recommendedSurface": "hybrid",
-      "documentation": "https://github.com/Nolanlaw/mapgis-local-agent/blob/main/docs/V3-DELIVERY-REPORT.md"
+      "documentation": "https://github.com/Nolanlaw/mapgis-mcp#readme"
     }
   }
 }

@@ -107,16 +107,15 @@ def main():
             print(json.dumps(_run_modern(args, params), ensure_ascii=False, sort_keys=True))
             return
 
-        from .core import Bridge, json_text
+        from .transport.primitives import json_text
 
         if args.action in _MODERN_ACTIONS:
             print(json_text(_run_modern(args, params)))
             return
-        bridge = Bridge(args.root)
         if args.action in {"tools", "call"}:
             from mcp.types import CallToolResult
             from .server import build_server
-            server = build_server(bridge.root, surface=args.surface)
+            server = build_server(args.root, surface=args.surface)
             if args.action == "tools":
                 result = {"tools": [tool.model_dump(mode="json", by_alias=True, exclude_none=True)
                                      for tool in asyncio.run(server.list_tools())]}
@@ -136,17 +135,20 @@ def main():
         elif args.action == "capabilities":
             from .environment import capabilities
 
-            result = capabilities(bridge.root)
+            result = capabilities(args.root.resolve())
         elif args.action == "live":
             from .native_state import live_state
 
-            result = live_state(bridge.root, **params)
-        elif args.action == "delete":
-            from .deletion import prepare_deletion
-
-            result = prepare_deletion(bridge, **params)
+            result = live_state(args.root.resolve(), **params)
         else:
-            result = getattr(bridge, args.action)(**params)
+            from .core import Bridge
+
+            bridge = Bridge(args.root)
+            if args.action == "delete":
+                from .deletion import prepare_deletion
+                result = prepare_deletion(bridge, **params)
+            else:
+                result = getattr(bridge, args.action)(**params)
     except Exception as error:
         print(json.dumps({"error": type(error).__name__, "message": str(error)}, ensure_ascii=False, sort_keys=True))
         raise SystemExit(1)

@@ -13,7 +13,7 @@ import scipy
 from scipy.cluster.vq import kmeans2,ClusterError
 from scipy.spatial.distance import cdist
 from pydantic import BaseModel,ConfigDict,Field,StrictFloat,StrictInt,model_validator
-from .core import BridgeError
+from .foundation import BridgeError
 
 
 class IsodataParameters(BaseModel):

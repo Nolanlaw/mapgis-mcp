@@ -11,7 +11,6 @@ import math
 import struct
 import csv
 import json
-import os
 import uuid
 from pathlib import Path
 from typing import Literal
@@ -23,9 +22,11 @@ from rasterio.transform import from_origin
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from scipy.spatial import cKDTree
 
-from .core import Bridge, BridgeError, json_text, sha
+from .foundation import BridgeError, file_sha, json_text, sha
+from .io.crs_sidecar import explicit_crs
+from .ledger.requests import RequestLedger as Bridge
 from .artifacts import begin_bundle, finish_bundle, fail_bundle, reconcile_bundle
-from .raster import explicit_crs,file_sha
+from .volume_codec.checkpoint import save_checkpoint as _checkpoint
 
 MAX_POINTS = 1_000_000
 MAX_CELLS = 2_000_000
@@ -195,19 +196,7 @@ def encode_3dm(values,bounds,coordinate_error,value_error):
         'mean':statistics[2],'standard_deviation':statistics[3],'array_order':'zyx','missing_values':'not supported in this finite 3DEM profile',**loss}
 
 
-def read_3dm(file,statistics_policy='strict',encoding_policy='linear_only'):
-    if statistics_policy not in {'strict','report_discrepancies'}:raise BridgeError('VOLUME_3DM_STATISTICS_POLICY')
-    if encoding_policy not in {'linear_only','stored','physical'}:raise BridgeError('VOLUME_3DM_ENCODING_POLICY')
-    file=Path(file)
-    if not 58+8<=file.stat().st_size<=58+256*260+MAX_CELLS*4:raise BridgeError('VOLUME_3DM_SIZE')
-    blob=file.read_bytes()
-    signature,nz,*h=MODEL_HEADER.unpack_from(blob)
-    flags=h[10:12]
-    if (signature!=b'3DEM' or not 2<=nz<=256 or h[12:14]!=[58,0]
-        or flags not in ([0,0],[1,1]) or (encoding_policy=='linear_only' and flags!=[0,0])):
-        raise BridgeError('VOLUME_3DM_PROFILE: default finite linear-axis3DEM; explicit stored/physical permits the verified jointlog10Z/value1,1 profile only; directory@58 required')
-    fields=_finite(h[:10],'VOLUME_3DM_HEADER')
-    bounds=fields[[0,2,4,1,3,5]]
+def _read_model_layers(blob, nz, bounds, fields, statistics_policy):
     if 58+4*nz>len(blob):raise BridgeError('VOLUME_3DM_DIRECTORY')
     offsets=struct.unpack_from(f'<{nz}i',blob,58)
     previous=58+4*nz;layers=[];layer_info=[];axes=None;shape=None
@@ -234,6 +223,23 @@ def read_3dm(file,statistics_policy='strict',encoding_policy='linear_only'):
             layer_info[-1]|={'mean':stats[2],'standard_deviation':stats[3],
                 'statistics':_statistics_record(header_values[6:10],stats,matching)}
     if previous!=len(blob):raise BridgeError('VOLUME_3DM_TRAILING_DATA')
+    return layers, layer_info, axes, shape
+
+
+def read_3dm(file,statistics_policy='strict',encoding_policy='linear_only'):
+    if statistics_policy not in {'strict','report_discrepancies'}:raise BridgeError('VOLUME_3DM_STATISTICS_POLICY')
+    if encoding_policy not in {'linear_only','stored','physical'}:raise BridgeError('VOLUME_3DM_ENCODING_POLICY')
+    file=Path(file)
+    if not 58+8<=file.stat().st_size<=58+256*260+MAX_CELLS*4:raise BridgeError('VOLUME_3DM_SIZE')
+    blob=file.read_bytes()
+    signature,nz,*h=MODEL_HEADER.unpack_from(blob)
+    flags=h[10:12]
+    if (signature!=b'3DEM' or not 2<=nz<=256 or h[12:14]!=[58,0]
+        or flags not in ([0,0],[1,1]) or (encoding_policy=='linear_only' and flags!=[0,0])):
+        raise BridgeError('VOLUME_3DM_PROFILE: default finite linear-axis3DEM; explicit stored/physical permits the verified jointlog10Z/value1,1 profile only; directory@58 required')
+    fields=_finite(h[:10],'VOLUME_3DM_HEADER')
+    bounds=fields[[0,2,4,1,3,5]]
+    layers, layer_info, axes, shape = _read_model_layers(blob, nz, bounds, fields, statistics_policy)
     physical_z=np.array([layer['z'] for layer in layer_info])
     if np.any(np.diff(physical_z)<=0):raise BridgeError('VOLUME_3DM_LAYER_Z_ORDER')
     axes[2]=physical_z
@@ -507,13 +513,6 @@ def _start(bridge,payload,request_id,sources,name):
         (stage/'producer.json').write_text(json_text({'pid':process.pid,'start':process.create_time(),'executable':process.exe()}),encoding='utf8')
         (stage/'files').mkdir()
     return stage,receipt,new
-
-
-def _checkpoint(path,record):
-    temporary=path.with_suffix(path.suffix+'.tmp')
-    with temporary.open('w',encoding='utf8') as stream:
-        stream.write(json_text(record));stream.flush();os.fsync(stream.fileno())
-    os.replace(temporary,path)
 
 
 def _save_candidate(bridge,request_id,stage,name,metadata,sources):

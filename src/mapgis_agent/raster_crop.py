@@ -10,7 +10,7 @@ from rasterio.enums import MaskFlags
 from rasterio.windows import Window
 
 from .artifacts import begin_bundle, fail_bundle, finish_bundle
-from .core import BridgeError, json_text
+from .foundation import BridgeError, strict_json_text as json_text
 from .native_raster import _raster_sources, _snapshot_raster, raster_info
 
 

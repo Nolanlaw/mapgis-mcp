@@ -14,7 +14,9 @@ import numpy as np
 from pymapgis.reader import _read_crs
 from shapely.geometry import box
 
-from .core import BridgeError, annotation_text, native_ids, read_native, sha
+from .foundation import BridgeError, sha
+from .io.native import annotation_text, native_ids
+from .snapshot import read_native
 from .drc import frame_unit
 
 
@@ -153,6 +155,11 @@ def _text(image, value, x, y, color=INK, size=14, *, baseline=False, angle=0):
     region[:] = (region.astype(np.uint16) * (255 - alpha) + np.asarray(color, dtype=np.uint16) * alpha + 127) // 255
 
 
+def _layer_crs(reader):
+    # CGCS2000 layers keep their coordinate system in a file beside the layer.
+    return getattr(reader, 'effective_crs', reader.crs) or None
+
+
 def _read_layers(files):
     layers = []
     for source in files:
@@ -169,7 +176,7 @@ def _read_layers(files):
         raise BridgeError('PREVIEW_EMPTY: a preview needs nonempty native geometry')
     from .drc import check_frames
     for _, _, reader, _, _ in layers[1:]:
-        check_frames(layers[0][2].crs, reader.crs)
+        check_frames(_layer_crs(layers[0][2]), _layer_crs(reader))
     return layers
 
 
@@ -307,7 +314,7 @@ def _render(layers, output_png, width, height, dpi, drc_report, title, view=None
         _line(image, [(left-6, py), (left, py)], INK)
         _text(image, _number(bounds[0] + frac * (bounds[2]-bounds[0])), max(0, px-18), top+map_height+8, size=10)
         _text(image, _number(bounds[3] - frac * (bounds[3]-bounds[1])), 3, py-5, size=10)
-    _scale_bar(image, bounds, scale, layers[0][2].crs, left + 5, height - 38 if focus else height - 48,
+    _scale_bar(image, bounds, scale, _layer_crs(layers[0][2]), left + 5, height - 38 if focus else height - 48,
                min(130, map_width//3))
     return {'path': _save(image, output_png, dpi), 'width_px': width, 'height_px': height, 'dpi': dpi,
             'bounds': list(bounds), 'layer_order': [str(layer[1]) for layer in layers],

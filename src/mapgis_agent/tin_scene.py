@@ -7,16 +7,17 @@ import numpy as np
 import psutil
 import rasterio
 from pydantic import BaseModel,ConfigDict,Field,StrictInt,model_validator,ValidationError
+from .foundation import BridgeError, file_sha, json_text, sha
 from .artifacts import begin_bundle,finish_bundle,fail_bundle,reconcile_bundle
-from .core import Bridge,BridgeError,json_text,sha
-from .grid_analysis import _linear_scale
+from .ledger.requests import RequestLedger as Bridge
+from .terrain_runtime.terrain_metrics import _linear_scale
 from .native_backend import backend_configuration,_run_child,completed_native_child
 from .native_paths import NativePathAlias
-from .native_raster import _native_image,_raster_sources
+from .native_raster import _native_image
 from . import native_scene as scene_images
 from .native_scene import _source_member
-from .native_tin import _read_native,_tin_frame
-from .raster import file_sha
+from .terrain_runtime.tin_codec import _read_native, _tin_frame
+from .terrain_runtime.scene_io import bind_overlay, bind_texture, scene_members, read_scene_frame
 from .raster_tiles import read_native_tiles
 from .scene_texture import TextureInput,_texture_pixels,prepare_texture
 from .scene_lines import prepare_lines,line_profile
@@ -193,17 +194,7 @@ def _invoke(root,folder,log,mode='render'):
         return _run_child([str(executable),'tin.scene',mode,str(program),str(alias.path/'model.tin'),
             str(alias.path),str(alias.path/'settings.txt')],folder,log,mfc_windows=True)
 
-def prepare_native_tin_scene(bridge:Bridge,operation,file,expected_sha256,parameters,template,request_id,expected_members=None,texture=None,remove_texture=False,line_overlay=None,remove_line_overlay=False,flight=None):
-    if operation not in {'create','render','flight'}:raise BridgeError('TIN_SCENE_OPERATION')
-    flying=TinFlightParameters.model_validate(flight) if flight is not None else None
-    if (operation=='flight')!=bool(flying):raise BridgeError('TIN_SCENE_FLIGHT_OPTIONS')
-    if isinstance(parameters,TinSceneParameters):parameters=parameters.model_dump(exclude_unset=True)
-    image=TextureInput.model_validate(texture) if texture is not None else None
-    lines=TinLineOverlayInput.model_validate(line_overlay) if line_overlay is not None else None
-    if (image and remove_texture) or (remove_texture and operation=='create'):raise BridgeError('TIN_SCENE_TEXTURE_OPTIONS')
-    if (lines and remove_line_overlay) or (remove_line_overlay and operation=='create'):raise BridgeError('TIN_SCENE_LINE_OPTIONS')
-    if set(template)!={'name','crs'} or not isinstance(template['name'],str) or not template['name'].endswith('.scene.json'):
-        raise BridgeError('TIN_SCENE_TEMPLATE')
+def _tin_scene_source(file, operation, expected_members, parameters, expected_sha256, template, flying):
     source=Path(file).resolve(strict=True);document=None
     if operation=='create':
         if expected_members is not None:raise BridgeError('TIN_SCENE_MEMBERS: only saved scene render accepts expected_members')
@@ -224,20 +215,110 @@ def prepare_native_tin_scene(bridge:Bridge,operation,file,expected_sha256,parame
         pose=options.native_camera
         native_pose=pose.model_copy(update={key:_native_vector(getattr(pose,key)).tolist() for key in ['scales','eye_model','target_model','up']}|{'fov_degrees':float(np.float32(options.fov_degrees))})
         options=options.model_copy(update={'native_camera':native_pose})
-    image_sources=[]
-    if image:
-        image=image.model_copy(update={'file':str(Path(image.file).resolve(strict=True))})
-        image_sources=_raster_sources(Path(image.file),image.expected_sha256,image.expected_members)
-        known={v['file']:v['sha256'] for v in sources}
-        for item in image_sources:
-            if item['file'] in known:
-                if known[item['file']]!=item['sha256']:raise BridgeError('STALE_SOURCE')
-            else:sources.append(item);known[item['file']]=item['sha256']
+    return source, document, options, sources, model
+
+
+def _stage_texture(bridge, stage, image, image_sources, template, metrics, document, remove_texture, source):
+    native = stage / 'native'
+    texture_plan=None
+    if image:texture_plan=_prepare_tin_texture(bridge.root,stage,image,image_sources,template['crs'],metrics['bounds'])
+    elif document and document.get('texture') and not remove_texture:
+        for name in ['texture.msi','texture.tif']:shutil.copy2(source.parent/name,(native if name.endswith('.msi') else stage)/name)
+        texture_plan=_texture_description(stage/'texture.tif',template['crs'],metrics['bounds'])
+        if texture_plan!=document['texture']:raise BridgeError('TIN_SCENE_TEXTURE_BINDING')
+        _texture_native_readback(bridge.root,stage/'texture-inherited-readback',native/'texture.msi',stage/'texture.tif',texture_plan)
+    return texture_plan
+
+
+def _stage_lines(stage, lines, template, metrics, xyz, faces, edges, document, remove_line_overlay, source):
+    native = stage / 'native'
+    line_plan=None
     if lines:
-        lines=lines.model_copy(update={'file':str(Path(lines.file).resolve(strict=True))})
-        known={v['file']:v['sha256'] for v in sources}
-        if lines.file in known and known[lines.file]!=lines.expected_sha256:raise BridgeError('STALE_SOURCE')
-        if lines.file not in known:sources.append({'file':lines.file,'sha256':lines.expected_sha256})
+        prepare_lines(stage,lines,template['crs'],{'bounds':metrics['bounds']})
+        blob,line_plan=_line_transport(native/'overlay.wl',template['crs'],metrics['bounds'],xyz,faces,edges,lines.height_offset_m,lines.source_crs)
+        (native/'lines.xyz').write_bytes(blob)
+    elif document and document.get('line_overlay') and not remove_line_overlay:
+        description=document['line_overlay'];shutil.copy2(source.parent/'overlay.wl',native/'overlay.wl')
+        blob,line_plan=_line_transport(native/'overlay.wl',template['crs'],metrics['bounds'],xyz,faces,edges,description['height_offset_m'],description.get('source_crs'))
+        if line_plan!=description or blob!=(source.parent/'lines.xyz').read_bytes():raise BridgeError('TIN_SCENE_LINE_BINDING')
+        (native/'lines.xyz').write_bytes(blob)
+    return line_plan
+
+
+def _verify_tin_render(receipt, members, context, native, events):
+    flying=TinFlightParameters.model_validate(receipt['payload']['flight']) if receipt['payload'].get('flight') else None
+    if members.keys()!=({'model.tin','camera.bin','scene.tiles'}|({'texture.msi'} if context.get('texture') else set())|({'overlay.wl','lines.xyz'} if context.get('line_overlay') else set())|({'flight.avi','flight.pat'} if flying else set())):raise BridgeError('TIN_SCENE_NATIVE_INCOMPLETE')
+    pose=_camera_read(native/'camera.bin');metrics=context['metrics']
+    if pose.origin!=metrics['bounds'][:2]:raise BridgeError('TIN_SCENE_CAMERA_BASIS')
+    records=[v for v in events if v.get('event')=='tin_scene_rendered'];options=TinSceneParameters.model_validate(receipt['payload']['parameters'])
+    if (len(records)!=1 or records[0].get('window_visible') is not False or records[0].get('records_preserved') is not True
+        or (records[0].get('width'),records[0].get('height'),records[0].get('points'),records[0].get('triangles'))
+        !=(options.width,options.height,metrics['point_count'],metrics['triangle_count'])):raise BridgeError('TIN_SCENE_RENDER_READBACK')
+    if pose.fov_degrees!=float(np.float32(options.fov_degrees)):raise BridgeError('TIN_SCENE_FOV_READBACK')
+    return flying, pose, metrics, records, options
+
+
+def _verify_tin_overlays(events, context):
+    texture_events=[v for v in events if v.get('event')=='tin_texture_bound']
+    if context.get('texture'):
+        if len(texture_events)!=1:raise BridgeError('TIN_SCENE_TEXTURE_READBACK')
+        record=texture_events[0];w=record.get('width',0);h=record.get('height',0)
+        if not 128<=w<=1024 or not 128<=h<=1024 or w&(w-1) or h&(h-1) or record.get('bytes')!=w*h*3 or record.get('kind')!=1:raise BridgeError('TIN_SCENE_TEXTURE_READBACK')
+    elif texture_events:raise BridgeError('TIN_SCENE_TEXTURE_READBACK')
+    line_events=[v for v in events if v.get('event')=='tin_lines_bound'];line_plan=context.get('line_overlay')
+    if line_plan:
+        if len(line_events)!=1:raise BridgeError('TIN_SCENE_LINE_READBACK')
+        record=line_events[0]
+        if (record.get('active'),record.get('record_upper_bound'),record.get('vertices'))!=(line_plan['feature_count'],line_plan['record_upper_bound'],line_plan['sampled_vertices']) or record.get('all_xyz_equal') is not True or record.get('graphic_parameters_equal') is not True or record.get('licensed_solver_called') is not False:raise BridgeError('TIN_SCENE_LINE_READBACK')
+    elif line_events:raise BridgeError('TIN_SCENE_LINE_READBACK')
+    return texture_events, line_events, line_plan
+
+
+def _verify_tin_flight(bridge, native, host, events, flying, options, pose):
+    flight_plan=None;flight_host=None
+    if flying:
+        flight_host,readback=_invoke(bridge.root,native,'tin-flight-readback-'+uuid.uuid4().hex[:10]+'.json',mode='inspect')
+        if flight_host['pid']==host['pid']:raise BridgeError('TIN_FLIGHT_FRESH_READBACK')
+        flight_plan=validate_flight(events,readback,flying,options.width,options.height)
+        flight_plan['initial_camera']=options.native_camera.model_dump()
+        last=flight_plan['frame_details'][-1]
+        if not np.array_equal(_native_vector(last['eye_model']+last['target_model']),_native_vector(pose.eye_model+pose.target_model)):raise BridgeError('TIN_FLIGHT_FINAL_CAMERA')
+    return flight_plan, flight_host
+
+
+def _collect_tin_scene(bridge, stage, native, context, line_plan, flying, encoded_file, host, metrics, receipt):
+    files=stage/'files'
+    if files.exists():files.rename(stage/('incomplete-files-'+uuid.uuid4().hex[:10]))
+    files.mkdir()
+    for name in ['model.tin','camera.bin']+(['model.tin.json'] if 'model.tin.json' in context['inputs'] else [])+(['texture.msi'] if context.get('texture') else [])+(['overlay.wl','lines.xyz'] if line_plan else []):shutil.copy2(native/name,files/name)
+    if flying:
+        for name in ['flight.avi','flight.pat','flight.txt','initial-camera.bin']:shutil.copy2(native/name,files/name)
+    if context.get('texture'):
+        shutil.copy2(stage/'texture.tif',files/'texture.tif')
+        _texture_native_readback(bridge.root,stage/('texture-readback-'+uuid.uuid4().hex[:10]),files/'texture.msi',files/'texture.tif',context['texture'])
+    shutil.copy2(encoded_file,files/'scene.msi')
+    xyz,faces,edges,fresh_metrics,fresh=_read_native(bridge.root,files/'model.tin',stage/('reopen-'+uuid.uuid4().hex[:10]))
+    if fresh['pid']==host['pid'] or fresh_metrics!=metrics:raise BridgeError('TIN_SCENE_FRESH_READBACK')
+    if line_plan:
+        blob,description=_line_transport(files/'overlay.wl',receipt['payload']['template']['crs'],metrics['bounds'],xyz,faces,edges,line_plan['height_offset_m'],line_plan.get('source_crs'))
+        if blob!=(files/'lines.xyz').read_bytes() or description!=line_plan:raise BridgeError('TIN_SCENE_LINE_BINDING')
+    return files, fresh
+
+
+def prepare_native_tin_scene(bridge:Bridge,operation,file,expected_sha256,parameters,template,request_id,expected_members=None,texture=None,remove_texture=False,line_overlay=None,remove_line_overlay=False,flight=None):
+    if operation not in {'create','render','flight'}:raise BridgeError('TIN_SCENE_OPERATION')
+    flying=TinFlightParameters.model_validate(flight) if flight is not None else None
+    if (operation=='flight')!=bool(flying):raise BridgeError('TIN_SCENE_FLIGHT_OPTIONS')
+    if isinstance(parameters,TinSceneParameters):parameters=parameters.model_dump(exclude_unset=True)
+    image=TextureInput.model_validate(texture) if texture is not None else None
+    lines=TinLineOverlayInput.model_validate(line_overlay) if line_overlay is not None else None
+    if (image and remove_texture) or (remove_texture and operation=='create'):raise BridgeError('TIN_SCENE_TEXTURE_OPTIONS')
+    if (lines and remove_line_overlay) or (remove_line_overlay and operation=='create'):raise BridgeError('TIN_SCENE_LINE_OPTIONS')
+    if set(template)!={'name','crs'} or not isinstance(template['name'],str) or not template['name'].endswith('.scene.json'):
+        raise BridgeError('TIN_SCENE_TEMPLATE')
+    source, document, options, sources, model = _tin_scene_source(file, operation, expected_members, parameters, expected_sha256, template, flying)
+    image, image_sources = bind_texture(sources, image)
+    lines = bind_overlay(sources, lines)
     _,_,runtime=_runtime(bridge.root)
     payload={'operation':'native.scene.tin.'+operation,'file':str(source),'expected_sha256':expected_sha256,
         'parameters':options.model_dump(exclude_unset=True),'template':template,'expected_members':expected_members,'tin_scene_protocol':3,
@@ -252,23 +333,8 @@ def prepare_native_tin_scene(bridge:Bridge,operation,file,expected_sha256,parame
         if model.with_name(model.name+'.json').is_file():shutil.copy2(model.with_name(model.name+'.json'),native/'model.tin.json')
         xyz,faces,edges,metrics,host=_read_native(bridge.root,native/'model.tin',stage/'input-read')
         if options.native_camera and options.native_camera.origin!=metrics['bounds'][:2]:raise BridgeError('TIN_SCENE_CAMERA_BASIS')
-        texture_plan=None
-        if image:texture_plan=_prepare_tin_texture(bridge.root,stage,image,image_sources,template['crs'],metrics['bounds'])
-        elif document and document.get('texture') and not remove_texture:
-            for name in ['texture.msi','texture.tif']:shutil.copy2(source.parent/name,(native if name.endswith('.msi') else stage)/name)
-            texture_plan=_texture_description(stage/'texture.tif',template['crs'],metrics['bounds'])
-            if texture_plan!=document['texture']:raise BridgeError('TIN_SCENE_TEXTURE_BINDING')
-            _texture_native_readback(bridge.root,stage/'texture-inherited-readback',native/'texture.msi',stage/'texture.tif',texture_plan)
-        line_plan=None
-        if lines:
-            prepare_lines(stage,lines,template['crs'],{'bounds':metrics['bounds']})
-            blob,line_plan=_line_transport(native/'overlay.wl',template['crs'],metrics['bounds'],xyz,faces,edges,lines.height_offset_m,lines.source_crs)
-            (native/'lines.xyz').write_bytes(blob)
-        elif document and document.get('line_overlay') and not remove_line_overlay:
-            description=document['line_overlay'];shutil.copy2(source.parent/'overlay.wl',native/'overlay.wl')
-            blob,line_plan=_line_transport(native/'overlay.wl',template['crs'],metrics['bounds'],xyz,faces,edges,description['height_offset_m'],description.get('source_crs'))
-            if line_plan!=description or blob!=(source.parent/'lines.xyz').read_bytes():raise BridgeError('TIN_SCENE_LINE_BINDING')
-            (native/'lines.xyz').write_bytes(blob)
+        texture_plan = _stage_texture(bridge, stage, image, image_sources, template, metrics, document, remove_texture, source)
+        line_plan = _stage_lines(stage, lines, template, metrics, xyz, faces, edges, document, remove_line_overlay, source)
         (native/'settings.txt').write_text(_settings(options),encoding='ascii')
         if options.native_camera:(native/'camera-input.bin').write_bytes(_camera_bytes(options.native_camera))
         if flying:
@@ -294,70 +360,16 @@ def _finish_scene(bridge,request_id):
         if file_sha(Path(value['file']))!=value['sha256']:raise BridgeError('STALE_SOURCE')
     complete=completed_native_child(native,'native-tin-scene.json')
     if complete is None:return receipt|{'native_child':'RUNNING','replayed':False}
-    host,events=complete;members={}
-    for value in events:
-        if value.get('event')!='scene_file':continue
-        name=value['name'];path=_source_member(native,name)
-        if name in members or file_sha(path)!=value['sha256']:raise BridgeError('TIN_SCENE_CANDIDATE_CHANGED')
-        members[name]=value['sha256']
-    flying=TinFlightParameters.model_validate(receipt['payload']['flight']) if receipt['payload'].get('flight') else None
-    if members.keys()!=({'model.tin','camera.bin','scene.tiles'}|({'texture.msi'} if context.get('texture') else set())|({'overlay.wl','lines.xyz'} if context.get('line_overlay') else set())|({'flight.avi','flight.pat'} if flying else set())):raise BridgeError('TIN_SCENE_NATIVE_INCOMPLETE')
-    pose=_camera_read(native/'camera.bin');metrics=context['metrics']
-    if pose.origin!=metrics['bounds'][:2]:raise BridgeError('TIN_SCENE_CAMERA_BASIS')
-    records=[v for v in events if v.get('event')=='tin_scene_rendered'];options=TinSceneParameters.model_validate(receipt['payload']['parameters'])
-    if (len(records)!=1 or records[0].get('window_visible') is not False or records[0].get('records_preserved') is not True
-        or (records[0].get('width'),records[0].get('height'),records[0].get('points'),records[0].get('triangles'))
-        !=(options.width,options.height,metrics['point_count'],metrics['triangle_count'])):raise BridgeError('TIN_SCENE_RENDER_READBACK')
-    if pose.fov_degrees!=float(np.float32(options.fov_degrees)):raise BridgeError('TIN_SCENE_FOV_READBACK')
-    texture_events=[v for v in events if v.get('event')=='tin_texture_bound']
-    if context.get('texture'):
-        if len(texture_events)!=1:raise BridgeError('TIN_SCENE_TEXTURE_READBACK')
-        record=texture_events[0];w=record.get('width',0);h=record.get('height',0)
-        if not 128<=w<=1024 or not 128<=h<=1024 or w&(w-1) or h&(h-1) or record.get('bytes')!=w*h*3 or record.get('kind')!=1:raise BridgeError('TIN_SCENE_TEXTURE_READBACK')
-    elif texture_events:raise BridgeError('TIN_SCENE_TEXTURE_READBACK')
-    line_events=[v for v in events if v.get('event')=='tin_lines_bound'];line_plan=context.get('line_overlay')
-    if line_plan:
-        if len(line_events)!=1:raise BridgeError('TIN_SCENE_LINE_READBACK')
-        record=line_events[0]
-        if (record.get('active'),record.get('record_upper_bound'),record.get('vertices'))!=(line_plan['feature_count'],line_plan['record_upper_bound'],line_plan['sampled_vertices']) or record.get('all_xyz_equal') is not True or record.get('graphic_parameters_equal') is not True or record.get('licensed_solver_called') is not False:raise BridgeError('TIN_SCENE_LINE_READBACK')
-    elif line_events:raise BridgeError('TIN_SCENE_LINE_READBACK')
-    flight_plan=None;flight_host=None
-    if flying:
-        flight_host,readback=_invoke(bridge.root,native,'tin-flight-readback-'+uuid.uuid4().hex[:10]+'.json',mode='inspect')
-        if flight_host['pid']==host['pid']:raise BridgeError('TIN_FLIGHT_FRESH_READBACK')
-        flight_plan=validate_flight(events,readback,flying,options.width,options.height)
-        flight_plan['initial_camera']=options.native_camera.model_dump()
-        last=flight_plan['frame_details'][-1]
-        if not np.array_equal(_native_vector(last['eye_model']+last['target_model']),_native_vector(pose.eye_model+pose.target_model)):raise BridgeError('TIN_FLIGHT_FINAL_CAMERA')
+    host, events = complete
+    members = scene_members(native, events, _source_member, 'TIN_SCENE')
+    flying, pose, metrics, records, options = _verify_tin_render(receipt, members, context, native, events)
+    texture_events, line_events, line_plan = _verify_tin_overlays(events, context)
+    flight_plan, flight_host = _verify_tin_flight(bridge, native, host, events, flying, options, pose)
     encoded=scene_images._encode_frame(bridge.root,stage,native/'scene.tiles')
     if encoded is None:return receipt|{'native_child':'ENCODING','replayed':False}
     encoded_file,encoder_host,reused=encoded
-    files=stage/'files'
-    if files.exists():files.rename(stage/('incomplete-files-'+uuid.uuid4().hex[:10]))
-    files.mkdir()
-    for name in ['model.tin','camera.bin']+(['model.tin.json'] if 'model.tin.json' in context['inputs'] else [])+(['texture.msi'] if context.get('texture') else [])+(['overlay.wl','lines.xyz'] if line_plan else []):shutil.copy2(native/name,files/name)
-    if flying:
-        for name in ['flight.avi','flight.pat','flight.txt','initial-camera.bin']:shutil.copy2(native/name,files/name)
-    if context.get('texture'):
-        shutil.copy2(stage/'texture.tif',files/'texture.tif')
-        _texture_native_readback(bridge.root,stage/('texture-readback-'+uuid.uuid4().hex[:10]),files/'texture.msi',files/'texture.tif',context['texture'])
-    shutil.copy2(encoded_file,files/'scene.msi')
-    xyz,faces,edges,fresh_metrics,fresh=_read_native(bridge.root,files/'model.tin',stage/('reopen-'+uuid.uuid4().hex[:10]))
-    if fresh['pid']==host['pid'] or fresh_metrics!=metrics:raise BridgeError('TIN_SCENE_FRESH_READBACK')
-    if line_plan:
-        blob,description=_line_transport(files/'overlay.wl',receipt['payload']['template']['crs'],metrics['bounds'],xyz,faces,edges,line_plan['height_offset_m'],line_plan.get('source_crs'))
-        if blob!=(files/'lines.xyz').read_bytes() or description!=line_plan:raise BridgeError('TIN_SCENE_LINE_BINDING')
-    executable,bas=backend_configuration(bridge.root);read=stage/('image-read-'+uuid.uuid4().hex[:10]);read.mkdir()
-    raw=read/'scene.tiles';image_host,_=_native_image(executable,bas,read/'native','to_raw',files/'scene.msi',raw)
-    profile={'transform':[1.,0.,0.,0.,1.,0.],'color_interpretation':['red','green','blue']}
-    read_native_tiles(raw,files/'scene.tif',profile);read_native_tiles(native/'scene.tiles',read/'original-frame.tif',profile)
-    with rasterio.open(files/'scene.tif') as ds:
-        if (ds.width,ds.height,ds.count,ds.dtypes)!=(options.width,options.height,3,('uint8',)*3) or ds.crs or not np.all(ds.read_masks()==255):raise BridgeError('TIN_SCENE_PIXEL_PROFILE')
-        pixels=ds.read()
-    with rasterio.open(read/'original-frame.tif') as ds:
-        if not np.array_equal(ds.read(),pixels):raise BridgeError('TIN_SCENE_ENCODER_PIXEL_MISMATCH')
-    if flight_plan and sha(np.moveaxis(pixels,0,2).tobytes())!=flight_plan['frame_details'][-1]['rgb_sha256']:raise BridgeError('TIN_FLIGHT_POSTER_PIXELS')
-    with rasterio.open(files/'scene.png','w',driver='PNG',width=options.width,height=options.height,count=3,dtype='uint8') as out:out.write(pixels)
+    files, fresh = _collect_tin_scene(bridge, stage, native, context, line_plan, flying, encoded_file, host, metrics, receipt)
+    image_host, pixels = read_scene_frame(bridge.root, stage, files, options, _native_image, 'TIN_SCENE', flight_plan)
     if any(file_sha(_source_member(native,name))!=wanted for name,wanted in members.items()):raise BridgeError('TIN_SCENE_NATIVE_CHANGED_DURING_READBACK')
     bound={v.name:file_sha(v) for v in files.iterdir() if v.is_file()};eye,target=_world_camera(pose)
     document={'format':FORMAT,'native_tin':'model.tin','frame':receipt['payload']['template']['crs'],'members':bound,

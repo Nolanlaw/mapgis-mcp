@@ -1,13 +1,18 @@
 """Native CLN catalog and editable legend layout, in isolated SDK processes."""
 from __future__ import annotations
-import json,math,os,re,shutil,uuid
+import math,re,shutil,uuid
 from pathlib import Path
-import psutil
-from .artifacts import begin_bundle,finish_bundle,fail_bundle,reconcile_bundle
-from .core import Bridge,BridgeError,json_text,sha,read_native,native_ids,annotation_text
-from .native_backend import backend_configuration,completed_native_child,native_file_info
-from .native_com import private_com_runtime,invoke_com
-from .raster import file_sha
+from .artifacts import begin_bundle,finish_bundle,fail_bundle
+from .native_business.reconcile_helpers import (
+    fresh_output_folder, record_producer, recover_native,
+)
+from .ledger.requests import RequestLedger as Bridge
+from .foundation import BridgeError, file_sha, json_text, sha
+from .io.native import annotation_text, native_ids
+from .snapshot import read_native
+from .native_backend import backend_configuration,native_file_info
+from .native_business.com_common import private_com_runtime
+from .native_business.com_io import invoke_com
 
 KINDS={0:'line',1:'point',2:'region'}
 DEFAULTS={
@@ -26,6 +31,20 @@ def _text(value,limit,empty=False):
     return value
 
 
+def _legend_style(kind, style):
+    if not isinstance(style,dict) or set(style)-set(DEFAULTS[kind]):raise BridgeError('LEGEND_STYLE_FIELDS')
+    style=DEFAULTS[kind]|style
+    for key,value in style.items():
+        if type(value) not in (int,float) or not math.isfinite(value):raise BridgeError('LEGEND_STYLE_NUMBER')
+        if key in INTEGERS:
+            limit=255 if key in {'layer','pattern_color','color'} and kind=='point' else 255 if key in {'layer','pattern_color'} else 32767 if key in {'linetype','aux_linetype','symbol_no','pattern'} else 65535
+            if type(value) is not int or not 0<=value<=limit:raise BridgeError('LEGEND_STYLE_INTEGER: '+key)
+        if key in {'height','width','x_coef','y_coef'} and not (key=='width' and kind=='line') and value<=0:raise BridgeError('LEGEND_STYLE_DIMENSION: '+key)
+        if key in {'pattern_height','pattern_width'} and (value<0 or style['pattern']>0 and value==0):raise BridgeError('LEGEND_STYLE_DIMENSION: '+key)
+        if (key=='pen_width' or key=='width' and kind=='line') and value<0:raise BridgeError('LEGEND_STYLE_DIMENSION: '+key)
+    return style
+
+
 def legend_spec(items,parameters):
     if not isinstance(parameters,dict) or set(parameters)!={'name','title','bounds','columns'}:raise BridgeError('LEGEND_PARAMETERS: name/title/bounds/columns required')
     if not isinstance(parameters['name'],str) or not re.fullmatch(r'[a-z0-9][a-z0-9_.-]{0,55}\.cln',parameters['name']):raise BridgeError('LEGEND_OUTPUT_NAME')
@@ -39,17 +58,7 @@ def legend_spec(items,parameters):
         kind=item['kind']
         if not isinstance(kind,str) or kind not in DEFAULTS:raise BridgeError('LEGEND_ITEM_KIND')
         if type(item['code']) is not int or not -(2**31)<=item['code']<2**31:raise BridgeError('LEGEND_CLASS_CODE')
-        style=item.get('style',{})
-        if not isinstance(style,dict) or set(style)-set(DEFAULTS[kind]):raise BridgeError('LEGEND_STYLE_FIELDS')
-        style=DEFAULTS[kind]|style
-        for key,value in style.items():
-            if type(value) not in (int,float) or not math.isfinite(value):raise BridgeError('LEGEND_STYLE_NUMBER')
-            if key in INTEGERS:
-                limit=255 if key in {'layer','pattern_color','color'} and kind=='point' else 255 if key in {'layer','pattern_color'} else 32767 if key in {'linetype','aux_linetype','symbol_no','pattern'} else 65535
-                if type(value) is not int or not 0<=value<=limit:raise BridgeError('LEGEND_STYLE_INTEGER: '+key)
-            if key in {'height','width','x_coef','y_coef'} and not (key=='width' and kind=='line') and value<=0:raise BridgeError('LEGEND_STYLE_DIMENSION: '+key)
-            if key in {'pattern_height','pattern_width'} and (value<0 or style['pattern']>0 and value==0):raise BridgeError('LEGEND_STYLE_DIMENSION: '+key)
-            if (key=='pen_width' or key=='width' and kind=='line') and value<0:raise BridgeError('LEGEND_STYLE_DIMENSION: '+key)
+        style = _legend_style(kind, item.get('style', {}))
         result.append({'kind':kind,'name':_text(item['name'],90),'description':_text(item.get('description',''),127,True),'code':item['code'],'style':style})
     return result,{'name':parameters['name'],'title':_text(parameters['title'],127),'bounds':list(bounds),'columns':columns}
 
@@ -108,7 +117,7 @@ def prepare_native_legend(bridge,items,parameters,request_id):
     stage,receipt,new=begin_bundle(bridge,payload,request_id,[{'file':str(intent),'sha256':sha(encoded)}],parameters['name'])
     if not new:return receipt
     try:
-        owner=psutil.Process();(stage/'producer.json').write_text(json_text({'pid':os.getpid(),'start':owner.create_time(),'executable':owner.exe()}),encoding='utf8')
+        record_producer(stage)
         native=stage/'native';native.mkdir();private_com_runtime(bas.parent,stage/'sdk-runtime')
         (native/'legend.txt').write_text(_control(items,parameters),encoding='ascii')
         host,events=invoke_com(bridge.root,native,stage/'sdk-runtime','legend.create','-',parameters['name'],'legend.txt','native-com.json')
@@ -120,11 +129,9 @@ def finish_native_legend(bridge,request_id,stage,payload,host,events,recovered=F
     parameters=payload['parameters'];native=stage/'native';candidate=native/parameters['name'];items=_items(events);_check_items(items,payload['items'])
     saved=[v['sha256'] for v in events if v['event']=='legend_saved']
     if saved!=[file_sha(candidate)]:raise BridgeError('LEGEND_SAVE_RECEIPT_DIFF')
-    files=bridge.destination_path(stage/'files')
-    if files.exists():
-        if not recovered:raise BridgeError('LEGEND_STAGE_EXISTS')
-        files.rename(bridge.destination_path(stage/('incomplete-files-'+uuid.uuid4().hex[:8])))
-    files.mkdir();target=files/candidate.name;shutil.copyfile(candidate,target)
+    files = fresh_output_folder(bridge, stage, recovered, exists_error='LEGEND_STAGE_EXISTS',
+                                scope_error='LEGEND_STAGE_IDENTITY')
+    target=files/candidate.name;shutil.copyfile(candidate,target)
     vectors={};texts=[]
     for suffix,kind in [('.wt','POINT'),('.wl','LINE'),('.wp','POLYGON')]:
         source=candidate.with_suffix(suffix)
@@ -157,15 +164,5 @@ def finish_native_legend(bridge,request_id,stage,payload,host,events,recovered=F
 
 
 def reconcile_native_legend(bridge,request_id):
-    with bridge.connect() as db:row=db.execute('SELECT * FROM commands WHERE id=?',(request_id,)).fetchone()
-    if row is None:raise BridgeError('Unknown request_id')
-    receipt=bridge._receipt(row);stage=bridge.destination_path(receipt['stage'])
-    if row['state'] not in {'RUNNING','FAILED'} or (stage/'complete.json').is_file():return reconcile_bundle(bridge,request_id)
-    owner=json.loads((stage/'producer.json').read_text(encoding='utf8'))
-    try:
-        process=psutil.Process(owner['pid'])
-        if abs(process.create_time()-owner['start'])<.01 and process.exe()==owner['executable']:raise BridgeError('ARTIFACT_PRODUCER_RUNNING')
-    except psutil.NoSuchProcess:pass
-    complete=completed_native_child(stage/'native','native-com.json')
-    if complete is None:raise BridgeError('ARTIFACT_INCOMPLETE: native legend generation was not replayed')
-    return finish_native_legend(bridge,request_id,stage,receipt['payload'],*complete,recovered=True)
+    return recover_native(bridge, request_id, finish_native_legend,
+                          'native legend generation was not replayed')

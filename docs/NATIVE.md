@@ -4,6 +4,8 @@
 
 ## 运行条件
 
+按 [README](../README.md#install) 安装的，在命令提示符里运行一次 `mapgis-mcp --native` 就会打开下面的全部开关，`mapgis-mcp --no-native` 关掉。其余说明供使用分享包或源码目录的人参考。
+
 分享包先运行 scripts/portable.py setup。原生后端需要额外传入 --enable-native-legacy-host，接受本包独立子进程的旧版 DEP 兼容构建。系统 DEP、原 DLL 和其他应用不变。BAS60、mapprj60、msibase、mapdsp60、winout60 按实际用途逐项校验固定指纹。
 
 原厂菜单/控件通过mapgis_private_control调用，setup时显式传--enable-private-ui。协议、模块名单、原厂错误与专用替代路线见[本机调用范围](LOCAL67-ROUTES.md)。

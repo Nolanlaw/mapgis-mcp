@@ -1201,7 +1201,7 @@
       "tool": "mapgis_prepare_creation"
     },
     "parameters": {
-      "features": "Map-coordinate GeoJSON with unique string feature IDs; properties/style/text are separate",
+      "features": "Map-coordinate GeoJSON with unique string feature IDs; properties/style/text are separate. Text style height/width are drawing units: paper millimetres with a native projection, map metres with crs_delivery_mode dual_sidecar",
       "template": "name WT/WL/WP, explicit crs and positive map_scale",
       "request_id": "New CREATE ID"
     },

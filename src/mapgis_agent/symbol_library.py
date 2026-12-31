@@ -7,14 +7,14 @@ unknown parameter forms remain opaque. The installed libraries are never edited.
 """
 from __future__ import annotations
 
-import json
 import math
 from pathlib import Path
 import shutil
 import struct
 
-from .artifacts import begin_bundle,finish_bundle,fail_bundle
-from .core import Bridge,BridgeError,json_text,sha
+from .artifacts import begin_bundle, finish_bundle, fail_bundle
+from .foundation import BridgeError, sha, strict_json_text as json_text
+from .ledger.sqlite_ledger import SQLiteLedger as Bridge
 
 
 FILES={'symbol':'subgraph.lib','line':'linesty.lib','pattern':'fillgrph.lib'}
@@ -171,51 +171,143 @@ def system_library_info(folder:str,expected_manifest_sha256:str|None=None,kind:s
     return result
 
 
+def _primitive_style(primitive, library_kind):
+    if not isinstance(primitive, dict) or primitive.get('type') not in _TYPES:
+        raise BridgeError('LIBRARY_PRIMITIVE_TYPE')
+    kind = _TYPES[primitive['type']]
+    fields = {'center', 'radius'} if kind in _CURVES else {'parts'}
+    if kind == 3:
+        fields.update(('start_angle', 'end_angle'))
+    # KernelDriver::_DispSubgr uses word 2 for both circle fill and outline.
+    # Pattern::build_pattern reads fill from word 1 and outline from word 2.
+    # A symbol needs separate primitives to draw those in different colors.
+    fields.update(('type', 'color', 'width_index'))
+    if kind not in _CURVES or (library_kind == 'pattern' and kind in (4, 5)):
+        fields.add('fill_color')
+    if set(primitive) - fields:
+        raise BridgeError('LIBRARY_PRIMITIVE_TYPE')
+    color = primitive.get('color', 1)
+    fill = primitive.get('fill_color', 0)
+    width = primitive.get('width_index', 1)
+    if (any(type(v) is not int or not 0 <= v <= 32767 for v in (color, fill))
+            or type(width) is not int or not 0 <= width <= 15):
+        raise BridgeError('LIBRARY_GRAPHIC_PARAMETERS')
+    return kind, fill, color, width
+
+
+def _check_coordinates(point):
+    if (not isinstance(point, list) or len(point) != 2
+            or any(type(v) not in (int, float) or not math.isfinite(v) or abs(v) > 1e6 for v in point)):
+        raise BridgeError('LIBRARY_COORDINATES')
+
+
+def _curve_parameters(primitive, kind, library_kind):
+    center = primitive.get('center')
+    radius = primitive.get('radius')
+    _check_coordinates(center)
+    if library_kind == 'pattern' and any(not 0 <= v <= 1 for v in center):
+        raise BridgeError('LIBRARY_PATTERN_CENTER: native pattern centers must be0..1')
+    if type(radius) not in (int, float) or not math.isfinite(radius) or not 0 < radius <= 1e6:
+        raise BridgeError('LIBRARY_RADIUS')
+    start, end = 0., 0.
+    if kind == 3:
+        start, end = primitive.get('start_angle'), primitive.get('end_angle')
+        if (any(type(v) not in (int, float) or not math.isfinite(v) for v in (start, end))
+                or not 0 <= start < end <= 360):
+            raise BridgeError('LIBRARY_ARC_ANGLES')
+    parameters = struct.unpack('<6f', struct.pack('<6f', *center, radius, start, end, 0.))
+    if parameters[2] <= 0 or (kind == 3 and not parameters[3] < parameters[4]):
+        raise BridgeError('LIBRARY_CURVE_FLOAT32')
+    return parameters
+
+
 def _primitive_payload(primitives,*,library_kind:str='symbol')->bytes:
-    if not isinstance(primitives,list) or not 1<=len(primitives)<=2048:raise BridgeError('LIBRARY_PRIMITIVES')
-    descriptors=[];sizes=[];values=[]
+    if not isinstance(primitives, list) or not 1 <= len(primitives) <= 2048:
+        raise BridgeError('LIBRARY_PRIMITIVES')
+    descriptors, sizes, values = [], [], []
     for primitive in primitives:
-        if not isinstance(primitive,dict) or primitive.get('type') not in _TYPES:
-            raise BridgeError('LIBRARY_PRIMITIVE_TYPE')
-        kind=_TYPES[primitive['type']]
-        fields={'center','radius'}|({'start_angle','end_angle'} if kind==3 else set()) if kind in _CURVES else {'parts'}
-        has_fill=kind not in _CURVES or (library_kind=='pattern' and kind in (4,5))
-        style_fields={'type','color','width_index'}|({'fill_color'} if has_fill else set())
-        if set(primitive)-(style_fields|fields):raise BridgeError('LIBRARY_PRIMITIVE_TYPE')
-        color=primitive.get('color',1);fill=primitive.get('fill_color',0);width=primitive.get('width_index',1)
-        if any(type(v) is not int or not 0<=v<=32767 for v in (color,fill)) or type(width) is not int or not 0<=width<=15:
-            raise BridgeError('LIBRARY_GRAPHIC_PARAMETERS')
+        kind, fill, color, width = _primitive_style(primitive, library_kind)
         if kind in _CURVES:
-            # Original KernelDriver::_DispSubgr uses descriptor word2 for BOTH
-            # circle fill and outline, unlike SymEdit's word1 fill display.
-            # Pattern::build_pattern instead uses word1 for fill, word2 for
-            # outline. Expose separate fill_color there. In a symbol, compose
-            # filled + outline primitives for different colors; never accept
-            # a silently ignored fill_color.
-            center=primitive.get('center');radius=primitive.get('radius')
-            if not isinstance(center,list) or len(center)!=2 or any(type(v) not in (int,float) or not math.isfinite(v) or abs(v)>1e6 for v in center):raise BridgeError('LIBRARY_COORDINATES')
-            if library_kind=='pattern' and any(not 0<=v<=1 for v in center):raise BridgeError('LIBRARY_PATTERN_CENTER: native pattern centers must be0..1')
-            if type(radius) not in (int,float) or not math.isfinite(radius) or not 0<radius<=1e6:raise BridgeError('LIBRARY_RADIUS')
-            start,end=(primitive.get('start_angle'),primitive.get('end_angle')) if kind==3 else (0.,0.)
-            if kind==3 and (any(type(v) not in (int,float) or not math.isfinite(v) for v in (start,end)) or not 0<=start<end<=360):raise BridgeError('LIBRARY_ARC_ANGLES')
-            parameters=struct.unpack('<6f',struct.pack('<6f',*center,radius,start,end,0.))
-            if parameters[2]<=0 or (kind==3 and not parameters[3]<parameters[4]):raise BridgeError('LIBRARY_CURVE_FLOAT32')
-            descriptors.append(struct.pack('<5h',kind,fill,color,width,1));sizes.append(3);values.extend(parameters)
+            parameters = _curve_parameters(primitive, kind, library_kind)
+            descriptors.append(struct.pack('<5h', kind, fill, color, width, 1))
+            sizes.append(3)
+            values.extend(parameters)
             continue
-        parts=primitive.get('parts')
-        if not isinstance(parts,list) or not 1<=len(parts)<=32767:raise BridgeError('LIBRARY_PARTS')
-        descriptors.append(struct.pack('<5h',kind,fill,color,width,len(parts)))
+        parts = primitive.get('parts')
+        if not isinstance(parts, list) or not 1 <= len(parts) <= 32767:
+            raise BridgeError('LIBRARY_PARTS')
+        descriptors.append(struct.pack('<5h', kind, fill, color, width, len(parts)))
         for part in parts:
-            if not isinstance(part,list) or not 2<=len(part)<=16383 or (kind in (0,1) and (len(part)<4 or part[0]!=part[-1])):
+            if (not isinstance(part, list) or not 2 <= len(part) <= 16383
+                    or (kind in (0, 1) and (len(part) < 4 or part[0] != part[-1]))):
                 raise BridgeError('LIBRARY_VERTICES: polygons require closed rings')
             sizes.append(len(part))
             for point in part:
-                if not isinstance(point,list) or len(point)!=2 or any(type(v) not in (int,float) or not math.isfinite(v) or abs(v)>1e6 for v in point):
-                    raise BridgeError('LIBRARY_COORDINATES')
-                values+=point
-    if len(values)>32767:raise BridgeError('LIBRARY_VERTEX_STREAM_TOO_LARGE')
-    return (struct.pack('<hh',len(primitives),len(values))+b''.join(descriptors)
-            +struct.pack('<'+'h'*len(sizes),*sizes)+struct.pack('<'+'f'*len(values),*values))
+                _check_coordinates(point)
+                values += point
+    if len(values) > 32767:
+        raise BridgeError('LIBRARY_VERTEX_STREAM_TOO_LARGE')
+    return (struct.pack('<hh', len(primitives), len(values)) + b''.join(descriptors)
+            + struct.pack('<' + 'h'*len(sizes), *sizes) + struct.pack('<' + 'f'*len(values), *values))
+
+
+def _apply_color_change(change, palette, original):
+    action = change.get('action')
+    allowed = {'kind', 'action', 'kcmy'} | ({'id'} if action == 'replace' else set())
+    if action not in {'replace', 'append'} or set(change) != allowed:
+        raise BridgeError('LIBRARY_COLOR_CHANGE')
+    if palette is None:
+        if 'pcolor.lib' not in original:
+            raise BridgeError('LIBRARY_COLOR_MISSING')
+        palette = bytearray(original['pcolor.lib'])
+    colors = _colors(palette)
+    components = change['kcmy']
+    if (not isinstance(components, list) or len(components) != 4
+            or any(type(v) is not int or not 0 <= v <= 255 for v in components)):
+        raise BridgeError('LIBRARY_COLOR_COMPONENTS')
+    if action == 'append':
+        # _OpenColorLib reads count@8 records from offset 124, capped at 0x4000.
+        # _UpdateAColor zeros all 32 bytes before setting KCMY. Insert before
+        # any opaque trailing records, without reindexing.
+        identity = len(colors)
+        if identity >= 0x4000:
+            raise BridgeError('LIBRARY_COLOR_FULL')
+        offset = 124 + 32*identity
+        palette[offset:offset] = bytes(components) + bytes(28)
+        struct.pack_into('<H', palette, 8, identity + 1)
+    else:
+        identity = change['id']
+        if type(identity) is not int or not 1 <= identity < len(colors):
+            raise BridgeError('LIBRARY_COLOR_ID')
+        palette[124+32*identity:128+32*identity] = bytes(components)
+    return palette, {'kind': 'color', 'action': action, 'id': identity, 'kcmy': components}
+
+
+def _apply_record_change(change, updated, replaced):
+    if (not isinstance(change, dict) or change.get('kind') not in FILES
+            or change.get('action') not in ('append', 'replace')):
+        raise BridgeError('LIBRARY_CHANGE: append or replace with stable IDs required')
+    kind = change['kind']
+    action = change['action']
+    allowed = {'kind', 'action', 'id', 'dash_fraction' if kind == 'line' else 'primitives'}
+    if set(change) - allowed or (action == 'append' and 'id' in change):
+        raise BridgeError('LIBRARY_CHANGE_FIELDS')
+    identity = len(updated[kind]) + 1 if action == 'append' else change.get('id')
+    if type(identity) is not int or not 1 <= identity <= len(updated[kind]) + (action == 'append'):
+        raise BridgeError('LIBRARY_ID')
+    if kind == 'line':
+        fraction = change.get('dash_fraction')
+        if type(fraction) not in (int, float) or not math.isfinite(fraction) or not 0 < fraction <= 1:
+            raise BridgeError('LIBRARY_DASH_FRACTION')
+        value = [struct.pack('<4h4f', 1, 5 if fraction == 1 else 0, 2, 0, 0, 0, fraction, 0)]
+    else:
+        value = _primitive_payload(change.get('primitives'), library_kind=kind)
+    if action == 'append':
+        updated[kind].append(value)
+    else:
+        updated[kind][identity - 1] = value
+        replaced[kind].add(identity)
+    return {'kind': kind, 'action': action, 'id': identity}
 
 
 def prepare_system_library(bridge:Bridge,folder:str,expected_manifest_sha256:str,changes:list[dict],request_id:str)->dict:
@@ -226,43 +318,11 @@ def prepare_system_library(bridge:Bridge,folder:str,expected_manifest_sha256:str
     records={key:_read(original[name],key) for key,name in FILES.items()};updated={key:list(value) for key,value in records.items()}
     edits=[];replaced={key:set() for key in FILES};palette=None
     for change in changes:
-        if isinstance(change,dict) and change.get('kind')=='color':
-            action=change.get('action');allowed={'kind','action','kcmy'}|({'id'} if action=='replace' else set())
-            if action not in {'replace','append'} or set(change)!=allowed:raise BridgeError('LIBRARY_COLOR_CHANGE')
-            if palette is None:
-                if 'pcolor.lib' not in original:raise BridgeError('LIBRARY_COLOR_MISSING')
-                palette=bytearray(original['pcolor.lib'])
-            colors=_colors(palette);components=change['kcmy']
-            if not isinstance(components,list) or len(components)!=4 or any(type(v) is not int or not 0<=v<=255 for v in components):raise BridgeError('LIBRARY_COLOR_COMPONENTS')
-            if action=='append':
-                # Original _OpenColorLib reads count@8 records from offset124,
-                # capped at0x4000. _UpdateAColor initializes the32-byte ACOLOR
-                # to zero before setting KCMY; absent spot channels remain zero.
-                # Insert before any opaque trailing records, without reindexing.
-                identity=len(colors)
-                if identity>=0x4000:raise BridgeError('LIBRARY_COLOR_FULL')
-                offset=124+32*identity;palette[offset:offset]=bytes(components)+bytes(28)
-                struct.pack_into('<H',palette,8,identity+1)
-            else:
-                identity=change['id']
-                if type(identity) is not int or not 1<=identity<len(colors):raise BridgeError('LIBRARY_COLOR_ID')
-                palette[124+32*identity:128+32*identity]=bytes(components)
-            edits.append({'kind':'color','action':action,'id':identity,'kcmy':components})
-            continue
-        if not isinstance(change,dict) or change.get('kind') not in FILES or change.get('action') not in ('append','replace'):
-            raise BridgeError('LIBRARY_CHANGE: append or replace with stable IDs required')
-        kind=change['kind'];action=change['action'];allowed={'kind','action','id','dash_fraction' if kind=='line' else 'primitives'}
-        if set(change)-allowed or (action=='append' and 'id' in change):raise BridgeError('LIBRARY_CHANGE_FIELDS')
-        identity=len(updated[kind])+1 if action=='append' else change.get('id')
-        if type(identity) is not int or not 1<=identity<=len(updated[kind])+(action=='append'):raise BridgeError('LIBRARY_ID')
-        if kind=='line':
-            fraction=change.get('dash_fraction')
-            if type(fraction) not in (int,float) or not math.isfinite(fraction) or not 0<fraction<=1:raise BridgeError('LIBRARY_DASH_FRACTION')
-            value=[struct.pack('<4h4f',1,5 if fraction==1 else 0,2,0,0,0,fraction,0)]
-        else:value=_primitive_payload(change.get('primitives'),library_kind=kind)
-        if action=='append':updated[kind].append(value)
-        else:updated[kind][identity-1]=value;replaced[kind].add(identity)
-        edits.append({'kind':kind,'action':action,'id':identity})
+        if isinstance(change, dict) and change.get('kind') == 'color':
+            palette, edit = _apply_color_change(change, palette, original)
+        else:
+            edit = _apply_record_change(change, updated, replaced)
+        edits.append(edit)
     sources=[{'file':str(root/m['name']),'sha256':m['sha256']} for m in info['members']]
     payload={'operation':'native.system_library.edit','folder':str(root),'expected_manifest_sha256':expected_manifest_sha256,'changes':changes}
     stage,receipt,new=begin_bundle(bridge,payload,request_id,sources,'library.json')

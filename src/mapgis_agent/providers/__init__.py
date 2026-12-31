@@ -1,6 +1,6 @@
 """Select or inspect an implemented local provider without changing the host."""
 from .base import MapGISProvider, ProviderRegistry
-from .mapgis10_stub import MapGIS10ProviderStub
+from .mapgis10_stub import MapGIS10ProviderStub, MapGIS10StubProvider
 from .mapgis67 import MapGIS67Provider
 from .open_headless import OpenHeadlessProvider
 

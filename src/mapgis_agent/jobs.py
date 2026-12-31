@@ -7,16 +7,26 @@ from datetime import datetime, timezone
 from enum import StrEnum
 import inspect
 import json
+import logging
 import os
 from pathlib import Path
 import sqlite3
+from threading import Lock
+from time import sleep
 from typing import Any, Callable, Iterator
 from uuid import uuid4
 
 import psutil
 
-from .core import BridgeError
+from .transport.primitives import bridge_error
 from .errors import classify_error
+
+
+_log = logging.getLogger(__name__)
+# Share terminal receipts with other managers in this process if SQLite is
+# temporarily unable to persist even a minimal failure.
+_pending: dict[tuple[Path, str], tuple[str, str]] = {}
+_pending_lock = Lock()
 
 
 class JobState(StrEnum):
@@ -32,8 +42,11 @@ class _Cancelled(Exception):
     pass
 
 
-_RECEIPT_COLUMNS = ('job_id,op_id,request_id,state,progress,stage,created_at,updated_at,'
-                    'result_json,error_json,cancel_requested,worker_pid')
+_METADATA_COLUMNS = ('job_id,op_id,request_id,state,progress,stage,created_at,updated_at,'
+                     'error_json,cancel_requested,worker_pid')
+_RECEIPT_COLUMNS = _METADATA_COLUMNS + ',result_json'
+_SUMMARY_COLUMNS = (_METADATA_COLUMNS + ',LENGTH(CAST(result_json AS BLOB)) AS result_bytes,'
+                    '(result_json IS NOT NULL) AS has_result')
 
 
 def _now() -> str:
@@ -53,7 +66,7 @@ class JobContext:
 
     def update(self, progress: int, stage: str) -> None:
         if type(progress) is not int or not 0 <= progress <= 100 or not isinstance(stage, str) or not 1 <= len(stage) <= 160:
-            raise BridgeError('INVALID_JOB_PROGRESS: expected 0..100 and a short stage')
+            raise bridge_error('INVALID_JOB_PROGRESS: expected 0..100 and a short stage')
         with self._manager._connect() as db:
             db.execute("UPDATE jobs SET progress=MAX(progress,?),stage=?,updated_at=? "
                        "WHERE job_id=? AND state='RUNNING'", (progress, stage, _now(), self.job_id))
@@ -73,6 +86,7 @@ class JobManager:
         self._pid = os.getpid()
         self._started = psutil.Process(self._pid).create_time()
         with self._connect() as db:
+            db.execute('PRAGMA journal_mode=WAL')
             states = ','.join(repr(state.value) for state in JobState)
             db.execute(f'''CREATE TABLE IF NOT EXISTS jobs (
                 job_id TEXT PRIMARY KEY, op_id TEXT NOT NULL, request_id TEXT UNIQUE,
@@ -91,27 +105,38 @@ class JobManager:
         db = sqlite3.connect(self.db_path, timeout=15)
         db.row_factory = sqlite3.Row
         try:
+            db.execute('PRAGMA busy_timeout=15000')
             with db:
                 yield db
         finally:
             db.close()
 
-    @staticmethod
-    def _receipt(row: sqlite3.Row) -> dict:
+    def _receipt(self, row: sqlite3.Row, *, include_result: bool = True) -> dict:
         receipt = {key: row[key] for key in ('job_id', 'op_id', 'request_id', 'state', 'progress',
                                              'stage', 'created_at', 'updated_at', 'worker_pid')}
         receipt['cancel_requested'] = bool(row['cancel_requested'])
-        receipt['result'] = json.loads(row['result_json']) if row['result_json'] is not None else None
+        if include_result:
+            receipt['result'] = json.loads(row['result_json']) if row['result_json'] is not None else None
+        else:
+            receipt.update(result=None, result_omitted=True, has_result=bool(row['has_result']),
+                           result_bytes=int(row['result_bytes'] or 0))
         receipt['error'] = json.loads(row['error_json']) if row['error_json'] is not None else None
+        if receipt['state'] == 'RUNNING':
+            with _pending_lock:
+                pending = _pending.get((self.db_path, receipt['job_id']))
+            if pending:
+                receipt.update(state='FAILED', stage='result_write_failed', updated_at=pending[0],
+                               error=json.loads(pending[1]))
         return receipt
 
     def submit(self, op_id: str, fn: Callable[..., Any], *, request_id: str | None = None,
                fingerprint: str | None = None) -> dict:
         """Queue a zero-argument callable or a callable requiring one JobContext."""
         if not isinstance(op_id, str) or not op_id or not callable(fn):
-            raise BridgeError('INVALID_TOOL_ARGUMENTS: expected an operation ID and callable')
+            raise bridge_error('INVALID_TOOL_ARGUMENTS: expected an operation ID and callable')
         if request_id is not None and (not isinstance(request_id, str) or not 1 <= len(request_id) <= 100):
-            raise BridgeError('INVALID_TOOL_ARGUMENTS: invalid job request_id')
+            raise bridge_error('INVALID_TOOL_ARGUMENTS: invalid job request_id')
+        self._flush_pending()
         job_id = uuid4().hex
         now = _now()
         with self._connect() as db:
@@ -120,7 +145,7 @@ class JobManager:
                               (request_id,)).fetchone() if request_id else None)
             if old is not None:
                 if (old['op_id'], old['fingerprint']) != (op_id, fingerprint):
-                    raise BridgeError('JOB_REQUEST_CONFLICT: request_id is already bound')
+                    raise bridge_error('JOB_REQUEST_CONFLICT: request_id is already bound')
                 return self._receipt(old)
             db.execute('''INSERT INTO jobs(job_id,op_id,request_id,state,progress,stage,created_at,updated_at,
                                            worker_pid,worker_started_at,fingerprint)
@@ -132,7 +157,7 @@ class JobManager:
             with self._connect() as db:
                 db.execute("UPDATE jobs SET state='CANCELLED',stage='interrupted_before_start',updated_at=?,"
                            "error_json=? WHERE job_id=? AND state='QUEUED'",
-                           (_now(), _json(classify_error(BridgeError('JOB_INTERRUPTED'))), job_id))
+                           (_now(), _json(classify_error(bridge_error('JOB_INTERRUPTED'))), job_id))
         return self.status(job_id)
 
     def _run(self, job_id: str, fn: Callable[..., Any]) -> None:
@@ -161,37 +186,75 @@ class JobManager:
             self._finish(job_id, JobState.FAILED, 'failed', error=classify_error(exc))
         except BaseException:
             self._finish(job_id, JobState.UNCERTAIN_NEEDS_RECONCILE, 'worker_interrupted',
-                         error=classify_error(BridgeError('JOB_UNCERTAIN')))
+                         error=classify_error(bridge_error('JOB_UNCERTAIN')))
         else:
             try:
                 encoded = _json(result)
             except (TypeError, ValueError):
                 self._finish(job_id, JobState.UNCERTAIN_NEEDS_RECONCILE, 'result_not_serializable',
-                             error=classify_error(BridgeError('JOB_UNCERTAIN')))
+                             error=classify_error(bridge_error('JOB_UNCERTAIN')))
             else:
                 self._finish(job_id, JobState.SUCCEEDED, 'completed', result=encoded)
 
     def _finish(self, job_id: str, state: JobState, stage: str,
                 *, result: str | None = None, error: dict | None = None) -> None:
-        with self._connect() as db:
-            db.execute('''UPDATE jobs SET state=?,stage=?,updated_at=?,result_json=?,error_json=?,
-                          progress=CASE WHEN ?='SUCCEEDED' THEN 100 ELSE progress END
-                          WHERE job_id=? AND state='RUNNING' ''',
-                       (state, stage, _now(), result, _json(error) if error is not None else None, state, job_id))
+        try:
+            with self._connect() as db:
+                db.execute('''UPDATE jobs SET state=?,stage=?,updated_at=?,result_json=?,error_json=?,
+                              progress=CASE WHEN ?='SUCCEEDED' THEN 100 ELSE progress END
+                              WHERE job_id=? AND state='RUNNING' ''',
+                           (state, stage, _now(), result, _json(error) if error is not None else None, state, job_id))
+        except Exception as exc:
+            _log.exception('Job %s could not persist its %s receipt', job_id, state)
+            # Do not resend the result or replay the operation. Use an independent
+            # transaction and never overwrite a terminal state after an ambiguous commit.
+            failure = (_now(), json.dumps(classify_error(exc), separators=(',', ':')))
+            for delay in (0, 0.05, 0.2):
+                if delay:
+                    sleep(delay)
+                if self._persist_failure(job_id, failure):
+                    return
+            with _pending_lock:
+                _pending[self.db_path, job_id] = failure
+            _log.error('Job %s failure pending SQLite recovery', job_id)
+
+    def _persist_failure(self, job_id, failure):
+        try:
+            with self._connect() as db:
+                db.execute("UPDATE jobs SET state='FAILED',stage='result_write_failed',updated_at=?,error_json=? "
+                           "WHERE job_id=? AND state='RUNNING' AND worker_pid=? AND worker_started_at=?",
+                           (*failure, job_id, self._pid, self._started))
+            return True
+        except Exception:
+            _log.debug('Failed to record terminal job state for %s', job_id, exc_info=True)
+            return False
+
+    def _flush_pending(self):
+        with _pending_lock:
+            pending = [(key, value) for key, value in _pending.items() if key[0] == self.db_path]
+        for key, failure in pending:
+            if self._persist_failure(key[1], failure):
+                with _pending_lock:
+                    _pending.pop(key, None)
 
     def status(self, job_id: str) -> dict:
+        self._flush_pending()
         with self._connect() as db:
             row = db.execute(f'SELECT {_RECEIPT_COLUMNS} FROM jobs WHERE job_id=?', (job_id,)).fetchone()
         if row is None:
-            raise BridgeError('UNKNOWN_JOB')
+            raise bridge_error('UNKNOWN_JOB')
         return self._receipt(row)
 
-    def list_jobs(self, limit: int = 20) -> list[dict]:
+    def list_jobs(self, limit: int = 20, *, include_result: bool = True) -> list[dict]:
         if type(limit) is not int or limit < 0:
-            raise BridgeError('INVALID_LIMIT: limit must be a nonnegative integer')
+            raise bridge_error('INVALID_LIMIT: limit must be a nonnegative integer')
+        if type(include_result) is not bool:
+            raise bridge_error('INVALID_TOOL_ARGUMENTS: include_result must be boolean')
+        self._flush_pending()
+        columns = _RECEIPT_COLUMNS if include_result else _SUMMARY_COLUMNS
         with self._connect() as db:
-            rows = db.execute(f'SELECT {_RECEIPT_COLUMNS} FROM jobs ORDER BY created_at DESC,job_id DESC LIMIT ?', (limit,))
-            return [self._receipt(row) for row in rows]
+            rows = db.execute(f'SELECT {columns} FROM jobs ORDER BY created_at DESC,job_id DESC LIMIT ?', (limit,))
+            return [self._receipt(row, include_result=include_result) for row in rows]
 
     def cancel(self, job_id: str) -> dict:
         with self._connect() as db:
@@ -215,6 +278,7 @@ class JobManager:
 
     def reconcile_startup(self) -> dict[str, int]:
         """Settle orphaned receipt states without invoking a submitted callable."""
+        self._flush_pending()
         recovered = {JobState.CANCELLED.value: 0, JobState.UNCERTAIN_NEEDS_RECONCILE.value: 0}
         with self._connect() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -228,7 +292,7 @@ class JobManager:
                 else:
                     state, stage, code = JobState.UNCERTAIN_NEEDS_RECONCILE, 'reconcile_required', 'JOB_UNCERTAIN'
                 db.execute('UPDATE jobs SET state=?,stage=?,updated_at=?,error_json=? WHERE job_id=?',
-                           (state, stage, _now(), _json(classify_error(BridgeError(code))), row['job_id']))
+                           (state, stage, _now(), _json(classify_error(ValueError(code))), row['job_id']))
                 recovered[state] += 1
         return recovered
 
